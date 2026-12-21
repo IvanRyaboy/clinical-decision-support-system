@@ -1,0 +1,55 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cdss"
+version = "0.1.0"
+description = "Clinical Decision Support System: PySide6 client + microservice backend"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.32",
+    "pydantic>=2.9",
+    "pydantic-settings>=2.5",
+    "httpx>=0.27",
+    "httpx-sse>=0.4",
+    "sse-starlette>=2.1",
+    "sqlmodel>=0.0.22",
+    "alembic>=1.13",
+    "asyncpg>=0.29",
+    "psycopg[binary]>=3.2",
+    "structlog>=24.4",
+    "python-jose[cryptography]>=3.3",
+    "passlib[argon2]>=1.7",
+    "qdrant-client>=1.12",
+    "fhir.resources>=7.1",
+]
+
+[project.optional-dependencies]
+client = [
+    "PySide6>=6.7",
+    "qasync>=0.27",
+]
+dev = [
+    "pytest>=8.3",
+    "pytest-asyncio>=0.24",
+    "ruff>=0.7",
+    "mypy>=1.13",
+]
+
+# Код подключается через PYTHONPATH, пакет cdss как таковой не устанавливается:
+# устанавливаются только зависимости.
+[tool.setuptools]
+packages = []
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.mypy]
+python_version = "3.11"
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"

@@ -1,0 +1,113 @@
+x-service-base: &service-base
+  build: .
+  volumes:
+    - ./services:/app/services
+    - ./shared:/app/shared
+  env_file: .env
+  restart: unless-stopped
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: cdss
+      POSTGRES_PASSWORD: cdss
+      POSTGRES_DB: cdss
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U cdss -d cdss"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  qdrant:
+    image: qdrant/qdrant:latest
+    ports:
+      - "6333:6333"
+    volumes:
+      - qdrant_data:/qdrant/storage
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c ':> /dev/tcp/127.0.0.1/6333'"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  gateway:
+    <<: *service-base
+    command: uvicorn services.gateway.app.main:app --host 0.0.0.0 --port 8000 --reload
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  extraction:
+    <<: *service-base
+    command: uvicorn services.extraction.app.main:app --host 0.0.0.0 --port 8001 --reload
+    ports:
+      - "8001:8001"
+
+  rules:
+    <<: *service-base
+    command: uvicorn services.rules.app.main:app --host 0.0.0.0 --port 8002 --reload
+    ports:
+      - "8002:8002"
+
+  retrieval:
+    <<: *service-base
+    command: uvicorn services.retrieval.app.main:app --host 0.0.0.0 --port 8003 --reload
+    ports:
+      - "8003:8003"
+    depends_on:
+      qdrant:
+        condition: service_healthy
+
+  terminology:
+    <<: *service-base
+    command: uvicorn services.terminology.app.main:app --host 0.0.0.0 --port 8004 --reload
+    ports:
+      - "8004:8004"
+
+  ehr_connector:
+    <<: *service-base
+    command: uvicorn services.ehr_connector.app.main:app --host 0.0.0.0 --port 8005 --reload
+    ports:
+      - "8005:8005"
+
+  audit:
+    <<: *service-base
+    command: uvicorn services.audit.app.main:app --host 0.0.0.0 --port 8006 --reload
+    ports:
+      - "8006:8006"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  policy:
+    <<: *service-base
+    command: uvicorn services.policy.app.main:app --host 0.0.0.0 --port 8007 --reload
+    ports:
+      - "8007:8007"
+
+  identity:
+    <<: *service-base
+    command: uvicorn services.identity.app.main:app --host 0.0.0.0 --port 8008 --reload
+    ports:
+      - "8008:8008"
+
+  ollama:
+    image: ollama/ollama:latest
+    profiles: ["local-llm"]
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama_data:/root/.ollama
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
+  qdrant_data:
+  ollama_data:

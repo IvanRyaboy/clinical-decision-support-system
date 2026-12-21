@@ -1,0 +1,14 @@
+__pycache__
+*.pyc
+.env
+.venv
+data/postgres/
+data/qdrant/
+*.db
+.pytest_cache
+.ruff_cache
+.mypy_cache
+.idea
+.vscode
+.DS_Store
+*.egg-info
