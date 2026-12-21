@@ -25,6 +25,9 @@ dependencies = [
     "passlib[argon2]>=1.7",
     "qdrant-client>=1.12",
     "fhir.resources>=8.0",
+    "langgraph>=0.2.40",
+    "langchain>=0.3.5",
+    "langchain-openai>=0.2.5",
 ]
 
 [project.optional-dependencies]

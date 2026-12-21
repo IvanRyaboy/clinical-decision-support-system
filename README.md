@@ -27,6 +27,22 @@ docker compose run --rm gateway alembic upgrade head
 
 Локальная LLM (опционально): `docker compose --profile local-llm up -d`.
 
+## Клиент
+
+Десктоп-клиент запускается на хосте (не в Docker) из корня репозитория:
+
+```bash
+python -m venv .venv
+source .venv/bin/activate  # или .venv\Scripts\activate на Windows
+pip install -e ".[client]"
+python -m client.main
+```
+
+Клиенту нужны поднятые сервисы на портах 8000–8008 (gateway, extraction, rules, retrieval,
+terminology, ehr_connector, audit, policy, identity). Если окно открылось, но индикаторы серые
+или запросы падают, проверьте `docker compose ps` и `curl http://localhost:8000/health`.
+Подробности — в `client/README.md`.
+
 ## Проверка
 
 ```bash
