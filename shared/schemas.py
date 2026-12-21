@@ -1,6 +1,8 @@
-from typing import Literal
+from datetime import datetime
+from typing import Any, Literal
+from uuid import UUID, uuid4
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class HealthStatus(BaseModel):
@@ -8,3 +10,117 @@ class HealthStatus(BaseModel):
     status: Literal["ok", "degraded", "down"]
     checks: dict[str, bool] = {}
     version: str = "0.1.0"
+
+
+class ClinicalFact(BaseModel):
+    entity: str
+    value: str | float | None = None
+    unit: str | None = None
+    assertion_status: Literal["present", "absent", "possible", "conditional"] = "present"
+    evidence_quote: str | None = None
+    confidence: float = Field(ge=0.0, le=1.0, default=0.5)
+    code: str | None = None
+    code_system: str | None = None
+
+
+class ExtractionRequest(BaseModel):
+    patient_id: UUID
+    text: str
+
+
+class ExtractionResult(BaseModel):
+    request_id: UUID = Field(default_factory=uuid4)
+    facts: list[ClinicalFact] = []
+    model: str = "stub"
+
+
+class RuleHit(BaseModel):
+    rule_id: str
+    severity: Literal["info", "warning", "critical"]
+    explanation: str
+    supporting_facts: list[ClinicalFact] = []
+
+
+class RuleEvaluationRequest(BaseModel):
+    patient_id: UUID
+    facts: list[ClinicalFact]
+
+
+class RuleEvaluationResult(BaseModel):
+    request_id: UUID = Field(default_factory=uuid4)
+    hits: list[RuleHit] = []
+
+
+class RetrievalRequest(BaseModel):
+    query: str
+    top_k: int = 5
+
+
+class RetrievalChunk(BaseModel):
+    chunk_id: str
+    text: str
+    source: str
+    score: float
+
+
+class RetrievalResult(BaseModel):
+    request_id: UUID = Field(default_factory=uuid4)
+    chunks: list[RetrievalChunk] = []
+
+
+class RecommendationRequest(BaseModel):
+    patient_id: UUID
+    text: str
+
+
+class Recommendation(BaseModel):
+    request_id: UUID = Field(default_factory=uuid4)
+    summary: str
+    facts: list[ClinicalFact] = []
+    rule_hits: list[RuleHit] = []
+    sources: list[str] = []
+    requires_review: bool = True
+    generated_at: datetime
+
+
+class AuditEventIn(BaseModel):
+    actor_id: str
+    service: str
+    action: str
+    payload: dict[str, Any] = {}
+
+
+class AuditEventOut(AuditEventIn):
+    id: int
+    timestamp: datetime
+    prev_hash: str
+    hash: str
+
+
+class PolicyCheckRequest(BaseModel):
+    subject: str
+    action: str
+    resource: str
+
+
+class PolicyCheckResult(BaseModel):
+    allowed: bool
+    reason: str
+
+
+class RegisterRequest(BaseModel):
+    email: str
+    password: str
+    full_name: str | None = None
+
+
+class LoginRequest(BaseModel):
+    email: str
+    password: str
+
+
+class TokenResponse(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+    user_id: str
+    email: str

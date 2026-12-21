@@ -13,6 +13,18 @@ curl http://localhost:8000/health
 
 В PowerShell: `Copy-Item .env.example .env`.
 
+### Миграции БД
+
+После первого `up` (и после появления новых миграций) один раз применить миграции Alembic:
+
+```bash
+docker compose run --rm gateway alembic upgrade head
+```
+
+Миграции написаны вручную (SQL через `op.execute()`), лежат в `migrations/versions/`.
+Без них `audit` и `identity` не смогут работать с таблицами (`/health` у них покажет `ok` и без таблиц —
+проверяется только `SELECT 1`).
+
 Локальная LLM (опционально): `docker compose --profile local-llm up -d`.
 
 ## Проверка
@@ -35,7 +47,9 @@ curl http://localhost:8008/health   # identity
 
 ## Структура проекта
 
-- `shared/` — общий код сервисов: настройки (`settings.py`), схемы (`schemas.py`), HTTP-клиент с retry (`clients.py`).
+- `shared/` — общий код сервисов: настройки (`settings.py`), схемы (`schemas.py`), HTTP-клиент с retry (`clients.py`),
+  JSON-логирование structlog (`logging.py`), async-подключение к БД (`db.py`).
+- `migrations/`, `alembic.ini` — миграции Alembic (audit_event, app_user, role, user_role).
 - `services/` — микросервисы (FastAPI), по одному на папку: gateway, extraction, rules, retrieval,
   terminology, ehr_connector, audit, policy, identity.
 - `client/` — десктоп-клиент на PySide6 (`pip install -e ".[client]"`).

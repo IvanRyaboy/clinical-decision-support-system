@@ -3,6 +3,8 @@ x-service-base: &service-base
   volumes:
     - ./services:/app/services
     - ./shared:/app/shared
+    - ./migrations:/app/migrations
+    - ./alembic.ini:/app/alembic.ini
   env_file: .env
   restart: unless-stopped
 
