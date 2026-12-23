@@ -62,7 +62,7 @@ async def health() -> HealthStatus:
 
 
 def filter_points(points: list[ScoredPoint], req: RetrievalRequest) -> list[ScoredPoint]:
-    """Исключение по терминам → порог релевантности → top_k.
+    """population → исключение по терминам → порог релевантности → top_k.
 
     points отсортированы по убыванию score. Порог считается от лучшего из оставшихся:
     иначе исключённый чанк задаёт cutoff и вытесняет релевантные.
@@ -70,6 +70,19 @@ def filter_points(points: list[ScoredPoint], req: RetrievalRequest) -> list[Scor
     if not points:
         return []
     total_before = len(points)
+
+    if req.include_population:
+        allow = set(req.include_population)
+        points = [p for p in points if ((p.payload or {}).get("population") or "both") in allow]
+        if not points:
+            log.info(
+                "retrieval_all_excluded_by_population",
+                top_k=req.top_k,
+                total_before=total_before,
+                include_population=req.include_population,
+            )
+            return []
+    after_population = len(points)
 
     terms = [t.lower() for t in req.exclude_source_terms if t.strip()]
     if terms:
@@ -123,6 +136,7 @@ def filter_points(points: list[ScoredPoint], req: RetrievalRequest) -> list[Scor
     log.info(
         "retrieval_results",
         total_before=total_before,
+        after_population=after_population,
         after_exclude=after_source_exclude,
         after_text_exclude=len(points),
         after_threshold=len(kept),
@@ -131,6 +145,7 @@ def filter_points(points: list[ScoredPoint], req: RetrievalRequest) -> list[Scor
         abs_min=req.min_abs_score,
         exclude_terms=req.exclude_source_terms,
         exclude_text_terms=req.exclude_text_terms,
+        include_population=req.include_population,
     )
     return kept
 

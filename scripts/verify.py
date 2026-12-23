@@ -4,7 +4,7 @@
 audit actor_id, identity (JWT), extraction (stub / llm), SSE streaming generate,
 retrieval (hybrid search), recommend с источниками (нужен выполненный ingest),
 rules DSL (derived facts, BP-операторы, count, 17 правил), patient context (FHIR Patient,
-CRB-65, age-aware retrieval).
+CRB-65, age-aware retrieval, population-фильтр).
 Выход с кодом 1 при первой ошибке.
 
 Запускать из .venv проекта, не из системного Python:
@@ -442,7 +442,7 @@ def check_rules_cases(token: str | None) -> None:
         assert checks.get("rules_count") == 17, checks
         listed = client.get("http://127.0.0.1:8002/rules")
         assert listed.status_code == 200, f"GET /rules -> {listed.status_code}: {listed.text[:200]}"
-        assert listed.json().get("ruleset_version") == "0.9.3", listed.json()
+        assert listed.json().get("ruleset_version") == "0.9.4", listed.json()
         rules = listed.json().get("rules") or []
         assert len(rules) == 17, f"GET /rules: ожидалось 17 правил, получено {len(rules)}"
 
@@ -604,6 +604,47 @@ def check_patient_context(token: str | None) -> None:
         body = recommend(PATIENT_ID, "диагноз пневмония, ЧДД 32")
         assert "pneumonia-crb65-score-1" in {h["rule_id"] for h in body["rule_hits"]}
         ok("adult regression: CRB-65 still fires")
+
+        # 14.8: population-фильтр напрямую, без gateway и LLM.
+        def search_ids(population: list[str]) -> list[str]:
+            r = client.post(
+                f"{RETRIEVAL}/search",
+                json={
+                    "query": "пневмония критерии госпитализации ЧДД гипотензия",
+                    "top_k": 5,
+                    "include_population": population,
+                },
+            )
+            assert r.status_code == 200, f"search -> {r.status_code}: {r.text[:200]}"
+            return [c["chunk_id"] for c in r.json()["chunks"]]
+
+        ids = search_ids(["child", "both"])
+        assert "pneumonia-hosp-001" not in ids, f"adult chunk leaked to child: {ids}"
+        ids = search_ids(["adult", "both"])
+        assert "pneumonia-hosp-001" in ids, f"adult chunk not returned to adult: {ids}"
+        ok("population filter: pneumonia-hosp-001 excluded for child, included for adult")
+
+        # 14.9: ребёнок с тяжёлой пневмонией. «Госпитализация» допустима,
+        # взрослые шкала и «критерии госпитализации» — нет.
+        body = recommend(child, "диагноз пневмония, ЧДД 35, спутанность сознания, АД 85/50")
+        summary = body["summary"].lower()
+        assert "crb-65" not in summary and "crb65" not in summary, body["summary"][:300]
+        assert "критерии госпитализации" not in summary, (
+            f"adult framing leaked to child: {body['summary'][:300]}"
+        )
+        sources = " ".join(body.get("sources") or [])
+        assert "Внебольничная пневмония" not in sources or "детск" in sources.lower(), (
+            f"adult pneumonia source in child: {body.get('sources')}"
+        )
+        ok("child severe pneumonia: no adult criteria framing")
+
+        # 14.10: регрессия взрослого после population-фильтра.
+        body = recommend(PATIENT_ID, "диагноз пневмония, ЧДД 32")
+        assert "pneumonia-crb65-score-1" in {h["rule_id"] for h in body["rule_hits"]}
+        assert "Синтетическая сводка CDSS: Внебольничная пневмония" in body["sources"], (
+            f"adult lost pneumonia source: {body['sources']}"
+        )
+        ok("adult regression: CRB-65 still fires, adult chunks available")
 
 
 def main() -> int:

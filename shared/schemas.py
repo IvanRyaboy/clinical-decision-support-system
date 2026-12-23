@@ -82,6 +82,8 @@ class RetrievalRequest(BaseModel):
     # Термины для исключения по содержимому text (не source). Например ["CRB-65"] —
     # отсекает chunks, где в тексте упоминается CRB-65. Регистронезависимо.
     exclude_text_terms: list[str] = []
+    # Оставить только чанки с таким payload.population (без тега — "both"). Пусто — без фильтра.
+    include_population: list[Literal["child", "adult", "both"]] = []
 
 
 class RetrievalChunk(BaseModel):

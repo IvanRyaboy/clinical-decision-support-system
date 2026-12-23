@@ -19,6 +19,7 @@ from services.retrieval.app.embeddings import EMBEDDING_DIM
 from services.retrieval.app.store import COLLECTION, ensure_collection, make_client, upsert_chunks
 
 DEFAULT_PATH = Path(__file__).resolve().parent.parent / "data" / "guidelines" / "synthetic_v1.jsonl"
+POPULATIONS = ("child", "adult", "both")
 
 
 def load_chunks(path: Path) -> list[dict[str, Any]]:
@@ -36,6 +37,11 @@ def load_chunks(path: Path) -> list[dict[str, Any]]:
             value = chunk.get(field) if isinstance(chunk, dict) else None
             if not isinstance(value, str) or not value.strip():
                 raise ValueError(f"{path}:{number}: пустое или отсутствующее поле {field!r}")
+        if chunk.get("population", "both") not in POPULATIONS:
+            raise ValueError(
+                f"{path}:{number}: chunk {chunk['id']!r}: population {chunk['population']!r}, "
+                f"ожидалось одно из {', '.join(POPULATIONS)}"
+            )
         if chunk["id"] in seen:
             raise ValueError(f"{path}:{number}: повторный id {chunk['id']!r}")
         seen.add(chunk["id"])

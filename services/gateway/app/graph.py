@@ -71,7 +71,7 @@ _RETRIEVAL_TIMEOUT = 15.0
 # Фаза 7.x. Score — RRF Qdrant (ранговый), поэтому только relative-порог, без абсолютного.
 _MIN_SCORE_RATIO = 0.40
 _MIN_ABS_SCORE = 0.0
-# band-aid, заменить на metadata filter population в фазе 10
+# Defense-in-depth поверх include_population: substring по source.
 _PEDIATRIC_EXCLUDE_TERMS = ("дет", "ребён", "ребен")
 _ADULT_EXCLUDE_TERMS = ("взросл",)
 _ADULT_AGE = 18
@@ -268,12 +268,21 @@ def build_retrieval_query(state: RecommendationState) -> str:
     return " ".join(part.strip() for part in parts if part.strip())
 
 
+def age_include_population(patient_age: int | None) -> list[str]:
+    """Значения population чанков для пациента. Возраст неизвестен — только общие."""
+    if patient_age is None:
+        return ["both"]
+    return ["child", "both"] if patient_age < _ADULT_AGE else ["adult", "both"]
+
+
 def age_exclude_terms(patient_age: int | None) -> list[str]:
     """Термины source, по которым отсекаются чанки не той возрастной группы.
 
-    Возраст неизвестен — считаем пациента взрослым. Текст жалоб не учитывается.
+    Возраст неизвестен — отсекаются обе группы. Текст жалоб не учитывается.
     """
-    if patient_age is not None and patient_age < _ADULT_AGE:
+    if patient_age is None:
+        return [*_ADULT_EXCLUDE_TERMS, *_PEDIATRIC_EXCLUDE_TERMS]
+    if patient_age < _ADULT_AGE:
         return list(_ADULT_EXCLUDE_TERMS)
     return list(_PEDIATRIC_EXCLUDE_TERMS)
 
@@ -296,6 +305,7 @@ async def node_retrieve(state: RecommendationState) -> dict[str, Any]:
             top_k=_RETRIEVAL_TOP_K,
             min_score_ratio=_MIN_SCORE_RATIO,
             min_abs_score=_MIN_ABS_SCORE,
+            include_population=age_include_population(state.get("patient_age")),
             exclude_source_terms=age_exclude_terms(state.get("patient_age")),
             exclude_text_terms=age_exclude_text_terms(state.get("patient_age")),
         )
@@ -321,24 +331,31 @@ def unique_sources(retrieved: list[dict]) -> list[str]:
 
 
 def template_generate(state: RecommendationState) -> tuple[str, bool]:
-    """Шаблон фазы 3: fallback при generate_mode=template, пустом ключе или ошибке LLM."""
+    """Fallback без LLM (template, пустой ключ, ошибка LLM, guard): explanation правил и источники.
+
+    Всегда требует проверки врачом.
+    """
     facts = state.get("facts") or []
     hits = state.get("rule_hits") or []
-    retrieved = state.get("retrieved") or []
-    summary = (
-        f"Пациент: {state['patient_id']}. "
-        f"Обнаружено фактов: {len(facts)}. "
-        f"Сработало правил: {len(hits)}. "
-        f"Найдено источников: {len(retrieved)}."
-    )
+    sources = unique_sources(state.get("retrieved") or [])
+
+    lines = [
+        f"Пациент {state.get('patient_id', '?')}. Обнаружено клинических фактов: {len(facts)}."
+    ]
     if hits:
-        listed = ", ".join(f"{hit.get('rule_id')} ({hit.get('severity')})" for hit in hits)
-        summary = f"{summary} Правила: {listed}."
-    if retrieved:
-        cited = " ".join(f"[{source}]" for source in unique_sources(retrieved))
-        summary = f"{summary} Источники: {cited}."
-    requires_review = _deterministic_requires_review(facts, hits)
-    return summary, requires_review
+        lines += ["", "Сработавшие правила:"]
+        for hit in hits:
+            severity = str(hit.get("severity") or "info").upper()
+            explanation = hit.get("explanation") or hit.get("rule_id") or "?"
+            lines.append(f"- [{severity}] {explanation}")
+    else:
+        lines.append("Сработавших правил нет.")
+    if sources:
+        lines += ["", "Источники: " + ", ".join(sources[:5])]
+    else:
+        lines.append("Источники: нет данных в корпусе.")
+    lines += ["", "Требует проверки врачом."]
+    return "\n".join(lines), True
 
 
 def _deterministic_requires_review(facts: list[dict], hits: list[dict]) -> bool:
@@ -462,10 +479,15 @@ def _llm_enabled() -> bool:
     return True
 
 
+def _split_tokens(text: str) -> list[str]:
+    """Слова вместе с пробелами после них: склейка токенов сохраняет переносы строк."""
+    return re.findall(r"\S+\s*", text)
+
+
 async def _emit_text_tokens(writer: Any, text: str) -> None:
     _emit(writer, {"type": "generate_start"})
-    for word in text.split():
-        _emit(writer, {"type": "token", "text": f"{word} "})
+    for token in _split_tokens(text):
+        _emit(writer, {"type": "token", "text": token})
         await asyncio.sleep(0.05)
     _emit(writer, {"type": "generate_done", "usage": None})
 
@@ -500,14 +522,13 @@ async def node_generate(
             await _emit_text_tokens(writer, summary)
         return _generate_result(state, summary, True, None)
 
-    requires_review = _deterministic_requires_review(facts, hits)
-
     if not _llm_enabled():
-        summary, _ = template_generate(state)
+        summary, requires_review = template_generate(state)
         if emit_tokens:
             await _emit_text_tokens(writer, summary)
         return _generate_result(state, summary, requires_review, None)
 
+    requires_review = _deterministic_requires_review(facts, hits)
     messages = build_generate_messages(state)
 
     if emit_tokens:
@@ -533,7 +554,7 @@ async def node_generate(
         guard_triggered = fallback is not None
         if fallback is not None:
             summary, requires_review, usage = fallback, True, None
-            tokens = [f"{word} " for word in fallback.split()]
+            tokens = _split_tokens(fallback)
         for token in tokens:
             _emit(writer, {"type": "token", "text": token})
         _emit(writer, {"type": "generate_done", "usage": usage})

@@ -254,6 +254,7 @@ async def test_stream_done_has_sources(
 
 
 PEDIATRIC_EXCLUDED = ["дет", "ребён", "ребен"]
+ALL_AGE_EXCLUDED = ["взросл", *PEDIATRIC_EXCLUDED]
 
 
 def _spy_posts(monkeypatch: pytest.MonkeyPatch) -> dict[str, dict[str, Any]]:
@@ -319,6 +320,8 @@ async def test_retrieve_sends_threshold_and_age_filter(
     assert sent["search"]["min_abs_score"] == 0.0
     assert sent["search"]["exclude_source_terms"] == excluded
     is_child = excluded == ["взросл"]
+    group = "child" if is_child else "adult"
+    assert sent["search"]["include_population"] == [group, "both"]
     assert ("CRB-65" in sent["search"]["exclude_text_terms"]) is is_child
 
 
@@ -353,7 +356,8 @@ async def test_recommend_survives_ehr_failure(
     assert body["patient_sex"] is None
     assert body["rule_hits"]
     assert sent["evaluate"]["patient_age"] is None
-    assert sent["search"]["exclude_source_terms"] == PEDIATRIC_EXCLUDED
+    assert sent["search"]["include_population"] == ["both"]
+    assert sent["search"]["exclude_source_terms"] == ALL_AGE_EXCLUDED
     assert "CRB-65" in sent["search"]["exclude_text_terms"]
 
 
@@ -527,12 +531,14 @@ async def test_stream_template_event_order(
     _assert_stream_contract(events)
     tokens = [data.get("text", "") for name, data in events if name == "token"]
     summary = "".join(tokens)
-    assert "Обнаружено фактов:" in summary
+    assert "Обнаружено клинических фактов:" in summary
     done = events[-1][1]
-    assert done["requires_review"] is False
+    assert done["requires_review"] is True
     assert "request_id" in done
     assert done["sources"] == [FEVER_SOURCE, COUGH_SOURCE]
-    assert f"[{FEVER_SOURCE}]" in summary
+    assert f"Источники: {FEVER_SOURCE}, {COUGH_SOURCE}" in summary
+    # Переносы строк шаблона переживают разбиение на токены.
+    assert "\n\nСработавшие правила:\n- [INFO] " in summary
     assert done["patient_age"] == _age_from_birthdate("1980-01-01")
     assert done["patient_sex"] == "male"
 
@@ -666,7 +672,7 @@ async def test_stream_guard_replaces_hallucinated_score(
     _assert_stream_contract(events)
     summary = "".join(str(data.get("text")) for name, data in events if name == "token")
     assert "CRB" not in summary and "госпитализация" not in summary
-    assert "Обнаружено фактов:" in summary
+    assert "Обнаружено клинических фактов:" in summary
     done = events[-1][1]
     assert done["guard_triggered"] is True
     assert done["requires_review"] is True
@@ -679,7 +685,7 @@ async def test_recommend_guard_replaces_hallucinated_score(
     _fake_llm(monkeypatch, HALLUCINATED)
     body = await _recommend(client)
     assert "CRB" not in body["summary"]
-    assert "Обнаружено фактов:" in body["summary"]
+    assert "Обнаружено клинических фактов:" in body["summary"]
     assert body["requires_review"] is True
     assert body["usage"] is None
 

@@ -162,8 +162,10 @@ Gateway собирает рекомендацию узлом `node_generate`. Р
   Non-stream `POST /recommend` вызывает `complete_chat` (`stream=false`).
   `GET /recommend/stream` вызывает `{LLM_BASE_URL}/chat/completions` с `stream=true`,
   `stream_options.include_usage=true` и `thinking: {"type": "disabled"}`.
-- **`template`** — прежний детерминированный шаблон фазы 3 (`template_generate`). Он же
-  fallback, если ключ пуст или non-stream вызов LLM завершился ошибкой.
+- **`template`** — детерминированный шаблон (`template_generate`): число фактов, `explanation`
+  каждого сработавшего правила с severity, до 5 источников. Он же fallback, если ключ пуст,
+  non-stream вызов LLM завершился ошибкой или сработал guard. Ответ шаблона всегда
+  `requires_review=true`.
 - В поток и в `summary` попадает только `delta.content`. Поле `reasoning_content` игнорируется.
 - Финальный usage-чанк приходит с `choices=[]` и обрабатывается отдельно, без обращения к
   `choices[0]`. Если прокси отвечает 400 на `stream_options`, клиент один раз повторяет запрос
@@ -190,7 +192,7 @@ Gateway собирает рекомендацию узлом `node_generate`. Р
 ### Корпус и ingest
 
 Корпус — `data/guidelines/synthetic_v1.jsonl` (20 чанков по 200–500 символов), лежит в git.
-Поля: `id`, `source`, `section`, `text`.
+Поля: `id`, `source`, `section`, `text`, `population` (см. «Population tags»).
 
 ```bash
 docker compose build                 # после обновления кода фазы 7: новые зависимости
@@ -205,6 +207,29 @@ docker compose run --rm retrieval python scripts/ingest_guidelines.py
 не создаёт дублей (point id — UUID, выведенный из `id` чанка). Удалённые из файла чанки остаются
 в Qdrant, пока не выполнить `... ingest_guidelines.py --recreate`.
 
+### Population tags
+
+- Каждый чанк `synthetic_v1.jsonl` содержит `population`: `child`, `adult` или `both`. Ingest
+  проверяет значение (иначе ошибка с `id` чанка) и записывает его в Qdrant payload.
+- `/search` принимает `include_population`; пустой список — без фильтра. Чанк без `population`
+  в payload считается `both`. После смены тегов и после обновления с версии до 10c нужен
+  повторный ingest: без него все точки считаются `both`.
+- Gateway выбирает значения по возрасту из EHR:
+
+| `patient_age` | `include_population` | `exclude_source_terms` |
+|---|---|---|
+| None | `["both"]` | `взросл`, `дет`, `ребён`, `ребен` |
+| < 18 | `["child", "both"]` | `взросл` |
+| ≥ 18 | `["adult", "both"]` | `дет`, `ребён`, `ребен` |
+
+- `exclude_source_terms` остаётся как defense-in-depth: substring по `source` плюс тег.
+
+| population | чанки |
+|---|---|
+| `child` (1) | `cough-child-001` |
+| `adult` (12) | `fever-adult-001`, `fever-adult-002`, `arvi-001`, `cough-adult-001`, `pneumonia-crb65-001`, `pneumonia-hosp-001`, `htn-crisis-001`, `bp-norms-001`, `acs-001`, `acs-002`, `hypertensive-crisis-001`, `hypertension-001` |
+| `both` (7) | `paracetamol-001`, `ibuprofen-001`, `aspirin-001`, `dyspnea-001`, `asthma-001`, `antibiotics-arvi-001`, `mono-001` |
+
 ### Поиск
 
 - **Dense:** `sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2`, dim 384, cosine.
@@ -212,7 +237,8 @@ docker compose run --rm retrieval python scripts/ingest_guidelines.py
 - **Fusion:** RRF (Qdrant Query API). `score` — ранговый, это не вероятность и не степень
   релевантности.
 - **Порядок фильтрации:** из Qdrant берётся `top_k * 5` кандидатов (prefetch обеих ветвей и
-  итоговый limit) → `exclude_source_terms` → `exclude_text_terms` → порог релевантности →
+  итоговый limit) → `include_population` → `exclude_source_terms` → `exclude_text_terms` →
+  порог релевантности →
   не больше `top_k`.
 - **Reranker** не используется; добавим, если порога релевантности (ниже) не хватит.
 - Модели кэшируются в томе `hf_cache`. Первый старт retrieval скачивает их (нужен интернет);
@@ -232,23 +258,22 @@ docker compose run --rm retrieval python scripts/ingest_guidelines.py
 - Top-1 из оставшихся после `exclude_source_terms` сохраняется, если прошёл `min_abs_score`, чтобы
   валидный запрос не давал пустой результат. Если исключены все кандидаты, ответ пуст, в логах
   `"event": "retrieval_all_excluded"`.
-- `exclude_source_terms`: band-aid против источников не той возрастной группы. Gateway выбирает
-  термины по `patient_age` из EHR (см. «Patient context»): младше 18 — `взросл`, иначе (в том числе
-  при неизвестном возрасте) — `дет`, `ребён`, `ребен`. Слова в тексте жалоб на выбор не влияют.
-  В фазе 10 заменить на metadata-фильтр `population`. Проверяется только `source`: в `text`
-  подстрока `дет` есть в «будет», «свидетельствует», «противопоказан детям». Чанк с нейтральным
-  названием источника не отсекается.
+- `exclude_source_terms`: второй слой защиты от источников не той возрастной группы поверх
+  `include_population` (термины — в таблице «Population tags»). Слова в тексте жалоб на выбор не
+  влияют. Проверяется только `source`: в `text` подстрока `дет` есть в «будет»,
+  «свидетельствует», «противопоказан детям».
 - `exclude_text_terms`: регистронезависимое исключение по `text`, только для однозначных названий
   шкал (см. «Защита от LLM-вычисления шкал»). Если исключено всё, в логах
   `"event": "retrieval_all_excluded_by_text"`.
 - Как подобрать: смотрите `"event": "retrieval_results"` в логах retrieval (`total_before`,
-  `after_exclude`, `after_text_exclude`, `after_threshold`, `top_score`, `cutoff`,
-  `exclude_terms`, `exclude_text_terms`) на 5–10 запросах.
+  `after_population`, `after_exclude`, `after_text_exclude`, `after_threshold`, `top_score`, `cutoff`,
+  `exclude_terms`, `exclude_text_terms`, `include_population`) на 5–10 запросах. Если всё отсеял
+  population-фильтр — `"event": "retrieval_all_excluded_by_population"`.
 
 ### Pipeline
 
 `input_text` + `entity` фактов (кроме `absent`, до 5) + `explanation` правил (до 2) → query →
-исключение по возрасту → порог релевантности → до 5 чанков → в промпт generate как JSON (`source`, `section`, `text` до 500 символов) →
+фильтр population и исключения по возрасту → порог релевантности → до 5 чанков → в промпт generate как JSON (`source`, `section`, `text` до 500 символов) →
 уникальные `source` в `Recommendation.sources` (и в SSE-событии `done`).
 
 Retrieval — best-effort: если Qdrant или сервис недоступен, `/recommend` отвечает 200 с
@@ -317,7 +342,15 @@ Invoke-RestMethod -Method Post http://127.0.0.1:8003/search -ContentType 'applic
 | `pneumonia-crb65-score-1` | warning | пневмония + возраст ≥ 18 + ровно 1 компонент CRB-65, priority 12 | Синтетическая сводка CDSS: Пневмония |
 | `pneumonia-crb65-score-2-plus` | critical | пневмония + возраст ≥ 18 + 2 и более компонентов CRB-65, priority 5 | Синтетическая сводка CDSS: Пневмония |
 
-Всего 17 правил, `ruleset_version` 0.9.3.
+Всего 17 правил, `ruleset_version` 0.9.4.
+
+Тексты двух правил не зависят от возраста:
+
+- `pneumonia-antibiotics-info`: «Пневмония подтверждена. Оценить тяжесть по валидной для возраста
+  шкале; обсудить с врачом показания к госпитализации и антибактериальной терапии.»
+- `fever-cough-workup-info`: «Лихорадка + кашель — дифференциальная диагностика ОРВИ / пневмонии;
+  при подозрении на пневмонию оценить тяжесть по валидной для возраста шкале и обсудить с врачом
+  показания к госпитализации.»
 
 Проверка: `GET http://127.0.0.1:8002/health` (`ruleset_loaded`, `rules_count=17`), `GET http://127.0.0.1:8002/rules`. Если rules-сервис недоступен, `/recommend` отвечает 200 с пустыми `rule_hits`.
 
@@ -420,10 +453,9 @@ Invoke-RestMethod -Method Post http://127.0.0.1:8003/search -ContentType 'applic
   facts, и в `Recommendation.facts` их нет. В `supporting_facts` сработавшего правила они видны с
   `evidence_quote="ehr:patient_age"`.
 - CRB-65: компонент «65» берётся из `patient_age` (см. «CRB-65 полный»).
-- Age-aware retrieval: при `patient_age < 18` отсекаются источники со словом `взросл`, иначе —
-  `дет`/`ребён`/`ребен`. Исключение идёт до расчёта порога, поэтому он считается только по
-  подходящим по возрасту и нейтральным источникам, а запас `top_k * 5` позволяет им подняться
-  на место исключённых.
+- Age-aware retrieval: чанки отбираются по тегу `population` и дополнительно по `source`
+  (см. «Population tags»). Фильтры идут до расчёта порога, а запас `top_k * 5` позволяет
+  подходящим чанкам подняться на место исключённых.
 
 ### Защита от LLM-вычисления шкал (v0.8.2)
 
@@ -432,7 +464,8 @@ Invoke-RestMethod -Method Post http://127.0.0.1:8003/search -ContentType 'applic
 - Retrieval: при `patient_age < 18` или None чанки с CRB-65/CURB-65/PEWS в тексте исключаются
   (`exclude_text_terms`). Взрослым они доступны.
 - Post-generation guard: ответ LLM проверяется на шкалы, не подтверждённые `rule_id` из
-  `rule_hits`. При срабатывании `summary` заменяется на `template_generate`,
+  `rule_hits`. При срабатывании `summary` заменяется на `template_generate` (`explanation`
+  сработавших правил и источники, а не только `rule_id`),
   `requires_review=true`, `usage=null`, в логе warning `llm_hallucinated_score`, в SSE `done` —
   `guard_triggered: true`.
 - Default patient: `birth_date: null` для неизвестных `patient_id` и при нечитаемом реестре.
@@ -448,8 +481,6 @@ Invoke-RestMethod -Method Post http://127.0.0.1:8003/search -ContentType 'applic
   латинском написании; APACHE, NEWS без «2» и «шкала Глазго» словами он не ловит.
 - Guard проверяет названия шкал, а не выводы. Текст «показана срочная госпитализация» без
   названия шкалы он пропустит.
-- Чанк `pneumonia-hosp-001` со взрослыми порогами (ЧДД ≥ 30) названия шкалы не содержит и
-  по-прежнему доступен ребёнку; решение — `population`-тег (фаза 10c).
 - Взрослому с пневмонией и 0 компонентов CRB-65 упоминание шкалы в `summary` тоже приведёт к
   замене на template: hit'а `crb65` нет.
 
@@ -460,15 +491,12 @@ Invoke-RestMethod -Method Post http://127.0.0.1:8003/search -ContentType 'applic
   неизвестном `patient_id` возраст — None. Ограничение 7.x закрыто лишь для пациентов,
   заведённых в реестре.
 - При недоступности `ehr_connector` возраст `None`: возрастные правила не срабатывают, retrieval
-  по `source` работает как для взрослого (в том числе для ребёнка), но чанки с названиями шкал
+  получает только чанки `population: both`, чанки с названиями шкал
   исключаются. Таймаут EHR 2 с идёт параллельно с
   extraction, поэтому degraded median `/recommend` ~5.0 с (было 7.0 с), max ~7–8 с; при
   работающем сервисе медиана ~4.2 с (разброс — LLM).
 - Ребёнок может не получить детский источник, если в корпусе его нет по теме или запрос лексически
   беден: фильтр не добавляет релевантности, а только убирает взрослые чанки.
-- Источники с нейтральным названием (астма, пневмония, парацетамол) со взрослыми порогами ребёнку
-  по-прежнему попадают и могут стоять выше детского. Решение — metadata-тег `population` на чанках
-  (фаза 10) вместо substring-фильтра по `source`.
 - `patient_sex` в правилах пока не используется (CRB-65 от пола не зависит).
 - Гипертонический криз (≥ 180 / ≥ 120) от возраста не зависит. Детские нормы АД не учитываются.
 - Multi-BP из фазы 8 не закрыто: компоненты CRB-65 тоже сопоставляются с любым из измерений.
@@ -484,6 +512,21 @@ Invoke-RestMethod -Method Post http://127.0.0.1:8003/search -ContentType 'applic
 - `confusion` — бинарный факт; степень нарушения сознания (шкала Глазго) не извлекается.
 - Неизмеренный показатель не отличается от нормального: балл 0 или 1 при отсутствии ЧДД, АД или
   сведений о сознании — это нижняя оценка.
+
+### Ограничения фазы 10c
+
+- Теги `population` проставлены вручную по клиническому смыслу. Для нового чанка тег нужно задать
+  вручную; чанк без тега считается `both` и виден всем. Авто-разметка по словам «детск»/«взросл»
+  не делается: она ненадёжна.
+- `both`-чанки `paracetamol-001` и `ibuprofen-001` содержат взрослые дозировки, `asthma-001` —
+  взрослые пороги ЧДД и пульса. Они доступны и детям; разделение на отдельные чанки не сделано.
+- Для ребёнка в корпусе один детский чанк (кашель) и нет чанка про пневмонию. На детскую
+  пневмонию в `sources` попадают общие чанки, мало относящиеся к случаю.
+- Возраст неизвестен (`birth_date: null` или недоступен EHR) → только `both`. Взрослый без
+  возраста не получит чанки про ОКС, гипертонический криз и пневмонию; правила при этом работают.
+- Фраза «госпитализация» в `summary` ребёнка с тяжёлой пневмонией допустима; `verify.py` запрещает
+  только взрослую формулировку «критерии госпитализации» и CRB-65.
+- Извлечение возраста из текста («мальчик 5 лет») — фаза 10d.
 
 ## Authentication (phase 6b)
 
@@ -623,6 +666,8 @@ Docker Desktop на Windows пробрасывает порты только н�
   тест параллельности проверяет перекрытие интервалов, а не абсолютное время; ruleset 0.9.2.
 - v0.8.2 — защита от LLM-вычисления шкал: возраст в промпте, `exclude_text_terms`,
   post-generation guard с буферизацией стрима, default patient без `birth_date`; ruleset 0.9.3.
+- v0.9 — фаза 10c: теги `population` на чанках и фильтр `include_population`, нейтральные по
+  возрасту тексты правил, информативный fallback-шаблон; ruleset 0.9.4.
 
 ## Структура проекта
 

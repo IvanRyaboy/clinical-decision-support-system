@@ -124,4 +124,4 @@ async def test_recommend_endpoint(client: AsyncClient) -> None:
     body = response.json()
     assert body["facts"]
     assert body["rule_hits"]
-    assert "Обнаружено фактов:" in body["summary"]
+    assert "Обнаружено клинических фактов:" in body["summary"]

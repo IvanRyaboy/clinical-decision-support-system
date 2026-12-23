@@ -70,6 +70,7 @@ async def upsert_chunks(client: AsyncQdrantClient, chunks: list[dict[str, Any]])
                 "source": chunk["source"],
                 "section": chunk.get("section"),
                 "text": chunk["text"],
+                "population": chunk.get("population", "both"),
             },
         )
         for chunk, dense_vector, sparse_vector in zip(chunks, dense, sparse, strict=True)

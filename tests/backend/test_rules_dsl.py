@@ -106,7 +106,7 @@ def test_duplicate_rule_ids_raise_runtime_error(tmp_path: Path) -> None:
 
 def test_load_real_ruleset() -> None:
     ruleset = load_ruleset(str(RULESET_PATH))
-    assert ruleset.ruleset_version == "0.9.3"
+    assert ruleset.ruleset_version == "0.9.4"
     assert len(ruleset.rules) == 17
     assert len({rule.id for rule in ruleset.rules}) == 17
     priorities = {rule.id: rule.priority for rule in ruleset.rules}

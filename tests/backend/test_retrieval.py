@@ -317,6 +317,102 @@ def test_exclude_all_by_text_returns_empty(monkeypatch: pytest.MonkeyPatch) -> N
     )
 
 
+_POPULATION_CHUNKS = [
+    {"id": group, "source": "Пневмония", "text": "Пневмония: кашель.", "population": group}
+    for group in ("adult", "child", "both")
+]
+
+
+async def _population_ids(
+    memory_client: AsyncQdrantClient, api: AsyncClient, include: list[str]
+) -> set[str]:
+    await store.ensure_collection(memory_client)
+    await store.upsert_chunks(memory_client, _POPULATION_CHUNKS)
+    response = await api.post(
+        "/search",
+        json={"query": "кашель", "min_score_ratio": 0.0, "include_population": include},
+    )
+    assert response.status_code == 200
+    return {chunk["chunk_id"] for chunk in response.json()["chunks"]}
+
+
+@pytest.mark.usefixtures("fake_dense")
+async def test_include_population_child(
+    memory_client: AsyncQdrantClient, api: AsyncClient
+) -> None:
+    assert await _population_ids(memory_client, api, ["child", "both"]) == {"child", "both"}
+
+
+@pytest.mark.usefixtures("fake_dense")
+async def test_include_population_adult(
+    memory_client: AsyncQdrantClient, api: AsyncClient
+) -> None:
+    assert await _population_ids(memory_client, api, ["adult", "both"]) == {"adult", "both"}
+
+
+@pytest.mark.usefixtures("fake_dense")
+async def test_include_population_none_only_both(
+    memory_client: AsyncQdrantClient, api: AsyncClient
+) -> None:
+    assert await _population_ids(memory_client, api, ["both"]) == {"both"}
+
+
+@pytest.mark.usefixtures("fake_dense")
+async def test_include_population_empty_no_filter(
+    memory_client: AsyncQdrantClient, api: AsyncClient
+) -> None:
+    assert await _population_ids(memory_client, api, []) == {"adult", "child", "both"}
+
+
+@pytest.mark.usefixtures("fake_dense")
+async def test_include_population_missing_field_treated_as_both(
+    memory_client: AsyncQdrantClient, api: AsyncClient
+) -> None:
+    """Точки, загруженные до фазы 10c, не имеют ключа population в payload."""
+    await store.ensure_collection(memory_client)
+    await store.upsert_chunks(memory_client, _POPULATION_CHUNKS)
+    await memory_client.delete_payload(
+        store.COLLECTION, keys=["population"], points=[store.point_id("adult")]
+    )
+    response = await api.post(
+        "/search",
+        json={"query": "кашель", "min_score_ratio": 0.0, "include_population": ["child", "both"]},
+    )
+    assert {c["chunk_id"] for c in response.json()["chunks"]} == {"adult", "child", "both"}
+
+
+def test_population_filter_runs_before_threshold() -> None:
+    points = _points(1.0, 0.4)
+    points[0].payload["population"] = "adult"
+    points[1].payload["population"] = "child"
+    assert _kept_scores(points, include_population=["child", "both"]) == [0.4]
+
+
+def test_exclude_all_by_population_returns_empty() -> None:
+    points = _points(1.0)
+    points[0].payload["population"] = "adult"
+    assert _kept_scores(points, include_population=["both"]) == []
+
+
+def test_corpus_population_tags() -> None:
+    tags = {chunk["id"]: chunk.get("population") for chunk in load_chunks(DEFAULT_PATH)}
+    assert len(tags) == 20
+    assert set(tags.values()) == {"child", "adult", "both"}
+    assert tags["cough-child-001"] == "child"
+    assert tags["pneumonia-hosp-001"] == tags["pneumonia-crb65-001"] == "adult"
+    assert tags["aspirin-001"] == "both"
+
+
+@pytest.mark.parametrize("value", ['"elderly"', "null", '["adult"]'])
+def test_load_chunks_rejects_bad_population(tmp_path: Path, value: str) -> None:
+    path = tmp_path / "bad.jsonl"
+    path.write_text(
+        f'{{"id": "a", "source": "s", "text": "t", "population": {value}}}\n', encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="chunk 'a': population"):
+        load_chunks(path)
+
+
 def test_corpus_is_well_formed() -> None:
     chunks = load_chunks(DEFAULT_PATH)
     assert 15 <= len(chunks) <= 20
