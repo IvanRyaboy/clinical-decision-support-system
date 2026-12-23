@@ -8,6 +8,7 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 
 from services.gateway.app.main import app as gateway_app
+from shared.settings import settings
 
 PATIENT_ID = "00000000-0000-0000-0000-000000000001"
 EXTRACT_FACTS = [
@@ -74,6 +75,12 @@ def _payload_for(url: str) -> dict[str, Any]:
             "action": "recommendation_completed",
         }
     raise AssertionError(f"Unexpected upstream URL in mock: {url}")
+
+
+@pytest.fixture(autouse=True)
+def template_generate_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Unit-тесты gateway не ходят в LLM: шаблон фазы 3 остаётся детерминированным fallback.
+    monkeypatch.setattr(settings, "generate_mode", "template")
 
 
 @pytest.fixture

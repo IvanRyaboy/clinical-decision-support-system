@@ -1,4 +1,3 @@
-import asyncio
 import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -68,8 +67,8 @@ async def _call(
         raise HTTPException(502, f"Upstream call {path} failed: {exc!r}") from exc
 
 
-def _thread_config(patient_id: str | UUID) -> dict[str, Any]:
-    return {"configurable": {"thread_id": str(patient_id)}}
+def _thread_config(patient_id: str | UUID, *, emit_tokens: bool = False) -> dict[str, Any]:
+    return {"configurable": {"thread_id": str(patient_id), "emit_tokens": emit_tokens}}
 
 
 def recommendation_from_state(
@@ -77,6 +76,9 @@ def recommendation_from_state(
 ) -> Recommendation:
     retrieved = state.get("retrieved") or []
     sources = [str(chunk.get("source", "")) for chunk in retrieved if chunk.get("source")]
+    usage = state.get("usage")
+    if usage is not None and not isinstance(usage, dict):
+        usage = None
     return Recommendation(
         request_id=request_id or uuid4(),
         summary=state.get("summary") or "",
@@ -85,6 +87,7 @@ def recommendation_from_state(
         sources=sources,
         requires_review=bool(state.get("requires_review")),
         generated_at=datetime.now(timezone.utc),
+        usage=usage,
     )
 
 
@@ -99,6 +102,7 @@ async def emit_audit(patient_id: str, state: dict[str, Any]) -> None:
             "events": list(state.get("events") or []),
             "facts_count": len(state.get("facts") or []),
             "hits_count": len(state.get("rule_hits") or []),
+            "usage": state.get("usage"),
         },
     )
     try:
@@ -114,6 +118,16 @@ async def emit_audit(patient_id: str, state: dict[str, Any]) -> None:
 
 def _sse(event: str, data: dict[str, Any]) -> dict[str, str]:
     return {"event": event, "data": json.dumps(data, ensure_ascii=False)}
+
+
+def _unpack_stream_chunk(chunk: Any) -> tuple[str, Any] | None:
+    if isinstance(chunk, tuple) and len(chunk) == 2 and chunk[0] in {"updates", "custom"}:
+        return str(chunk[0]), chunk[1]
+    if isinstance(chunk, dict) and chunk.get("type") in {"updates", "custom"}:
+        return str(chunk["type"]), chunk.get("data")
+    if isinstance(chunk, dict):
+        return "updates", chunk
+    return None
 
 
 @app.get("/health", response_model=HealthStatus)
@@ -170,14 +184,34 @@ async def recommend_stream(
     async def event_stream() -> AsyncIterator[dict[str, str]]:
         request_id = uuid4()
         state_in = initial_state(patient_id, text)
-        config = _thread_config(patient_id)
+        config = _thread_config(patient_id, emit_tokens=True)
         merged: dict[str, Any] = dict(state_in)
+        generate_step_sent = False
+        usage: dict[str, Any] | None = None
         try:
             yield _sse("step", {"node": "extract"})
-            async for update in graph.astream(state_in, config=config, stream_mode="updates"):
-                if not isinstance(update, dict):
+            async for raw in graph.astream(
+                state_in, config=config, stream_mode=["updates", "custom"]
+            ):
+                unpacked = _unpack_stream_chunk(raw)
+                if unpacked is None:
                     continue
-                for node_name, node_update in update.items():
+                mode, data = unpacked
+                if mode == "custom" and isinstance(data, dict):
+                    event_type = data.get("type")
+                    if event_type in {"generate_start", "token"} and not generate_step_sent:
+                        yield _sse("step", {"node": "generate"})
+                        generate_step_sent = True
+                    if event_type == "token":
+                        yield _sse("token", {"text": str(data.get("text") or "")})
+                    elif event_type == "generate_done":
+                        done_usage = data.get("usage")
+                        if isinstance(done_usage, dict):
+                            usage = done_usage
+                    continue
+                if mode != "updates" or not isinstance(data, dict):
+                    continue
+                for node_name, node_update in data.items():
                     if isinstance(node_update, dict):
                         merged.update(node_update)
                     next_step = _NEXT_STEP_AFTER.get(node_name)
@@ -187,17 +221,19 @@ async def recommend_stream(
                             next_step = "retrieve"
                         else:
                             next_step = "generate"
-                    if next_step:
+                    if next_step == "generate":
+                        if not generate_step_sent:
+                            yield _sse("step", {"node": "generate"})
+                            generate_step_sent = True
+                    elif next_step:
                         yield _sse("step", {"node": next_step})
 
             snapshot = await graph.aget_state(config)
             if snapshot and snapshot.values:
                 merged.update(snapshot.values)
-
-            summary = str(merged.get("summary") or "")
-            for word in summary.split():
-                yield _sse("token", {"text": f"{word} "})
-                await asyncio.sleep(0.05)
+            if usage is None and isinstance(merged.get("usage"), dict):
+                usage = merged.get("usage")
+            merged["usage"] = usage
 
             recommendation = recommendation_from_state(merged, request_id=request_id)
             await emit_audit(str(patient_id), merged)
@@ -206,6 +242,7 @@ async def recommend_stream(
                 {
                     "request_id": str(recommendation.request_id),
                     "requires_review": recommendation.requires_review,
+                    "usage": recommendation.usage,
                 },
             )
         except Exception as exc:

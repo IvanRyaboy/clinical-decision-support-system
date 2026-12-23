@@ -1,12 +1,17 @@
 """LangGraph-оркестрация рекомендации: extract → rules → retrieve? → generate."""
 
+import asyncio
+import json
 from typing import Any, TypedDict
 from uuid import UUID
 
 import httpx
+import structlog
+from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, StateGraph
 
+from services.gateway.app.llm import LLMError, complete_chat, stream_chat
 from shared.schemas import (
     ClinicalFact,
     ExtractionRequest,
@@ -18,6 +23,27 @@ from shared.schemas import (
 )
 from shared.settings import settings
 
+log = structlog.get_logger()
+
+INSUFFICIENT_DATA_SUMMARY = (
+    "Недостаточно клинических данных для формирования рекомендации. "
+    "Требует проверки врачом."
+)
+
+GENERATE_SYSTEM_PROMPT = (
+    "Ты — помощник врача в системе поддержки врачебных решений (CDSS). "
+    "Ты НЕ ставишь диагноз и НЕ назначаешь лечение самостоятельно. "
+    "Сформируй краткое резюме для врача (до ~150 слов, по-русски) строго на основе "
+    "переданных структурированных фактов, сработавших правил и найденных источников. "
+    "Не придумывай факты и диагнозы, которых нет во входных данных. "
+    "Учитывай assertion_status: факты со статусом absent/possible/conditional не подавай "
+    "как подтверждённые. Если данных недостаточно — прямо скажи об этом. "
+    "Если есть критическое правило — явно укажи необходимость срочного пересмотра врачом. "
+    "В конце добавь фразу «Требует проверки врачом». Не давай дозировки препаратов."
+)
+
+_RETRIEVED_TEXT_LIMIT = 400
+
 
 class RecommendationState(TypedDict):
     patient_id: str
@@ -28,6 +54,7 @@ class RecommendationState(TypedDict):
     summary: str
     requires_review: bool
     events: list[str]
+    usage: dict | None
 
 
 def initial_state(patient_id: str | UUID, text: str) -> RecommendationState:
@@ -40,6 +67,7 @@ def initial_state(patient_id: str | UUID, text: str) -> RecommendationState:
         "summary": "",
         "requires_review": False,
         "events": [],
+        "usage": None,
     }
 
 
@@ -93,7 +121,8 @@ async def node_retrieve(state: RecommendationState) -> dict[str, Any]:
     }
 
 
-async def node_generate(state: RecommendationState) -> dict[str, Any]:
+def template_generate(state: RecommendationState) -> tuple[str, bool]:
+    """Шаблон фазы 3: fallback при generate_mode=template, пустом ключе или ошибке LLM."""
     facts = state.get("facts") or []
     hits = state.get("rule_hits") or []
     retrieved = state.get("retrieved") or []
@@ -106,12 +135,171 @@ async def node_generate(state: RecommendationState) -> dict[str, Any]:
     if hits:
         listed = ", ".join(f"{hit.get('rule_id')} ({hit.get('severity')})" for hit in hits)
         summary = f"{summary} Правила: {listed}."
-    requires_review = (not facts) or any(hit.get("severity") == "critical" for hit in hits)
+    requires_review = _deterministic_requires_review(facts, hits)
+    return summary, requires_review
+
+
+def _deterministic_requires_review(facts: list[dict], hits: list[dict]) -> bool:
+    return (not facts) or any(hit.get("severity") == "critical" for hit in hits)
+
+
+def build_generate_messages(state: RecommendationState) -> list[dict[str, str]]:
+    facts_payload = [
+        {
+            "canonical_entity": fact.get("canonical_entity"),
+            "entity": fact.get("entity"),
+            "value": fact.get("value"),
+            "unit": fact.get("unit"),
+            "assertion_status": fact.get("assertion_status"),
+            "confidence": fact.get("confidence"),
+        }
+        for fact in (state.get("facts") or [])
+    ]
+    hits_payload = [
+        {
+            "rule_id": hit.get("rule_id"),
+            "severity": hit.get("severity"),
+            "explanation": hit.get("explanation"),
+        }
+        for hit in (state.get("rule_hits") or [])
+    ]
+    retrieved_payload = []
+    for chunk in state.get("retrieved") or []:
+        text = str(chunk.get("text") or "")
+        retrieved_payload.append(
+            {
+                "source": chunk.get("source"),
+                "text": text[:_RETRIEVED_TEXT_LIMIT],
+            }
+        )
+    user_payload = {
+        "facts": facts_payload,
+        "rule_hits": hits_payload,
+        "retrieved": retrieved_payload,
+    }
+    return [
+        {"role": "system", "content": GENERATE_SYSTEM_PROMPT},
+        {
+            "role": "user",
+            "content": json.dumps(user_payload, ensure_ascii=False, separators=(",", ":")),
+        },
+    ]
+
+
+def _stream_writer():
+    try:
+        from langgraph.config import get_stream_writer
+
+        return get_stream_writer()
+    except Exception:
+        return None
+
+
+def _emit(writer: Any, payload: dict[str, Any]) -> None:
+    if writer is None:
+        return
+    try:
+        writer(payload)
+    except Exception:
+        return
+
+
+def _should_emit_tokens(config: RunnableConfig | None) -> bool:
+    if not config:
+        return False
+    configurable = config.get("configurable") or {}
+    return bool(configurable.get("emit_tokens"))
+
+
+def _llm_enabled() -> bool:
+    if settings.generate_mode != "llm":
+        return False
+    if not settings.deepseek_api_key:
+        log.warning("generate_fallback_template", reason="DEEPSEEK_API_KEY empty")
+        return False
+    return True
+
+
+async def _emit_text_tokens(writer: Any, text: str) -> None:
+    _emit(writer, {"type": "generate_start"})
+    for word in text.split():
+        _emit(writer, {"type": "token", "text": f"{word} "})
+        await asyncio.sleep(0.05)
+    _emit(writer, {"type": "generate_done", "usage": None})
+
+
+def _generate_result(
+    state: RecommendationState,
+    summary: str,
+    requires_review: bool,
+    usage: dict | None,
+) -> dict[str, Any]:
     return {
         "summary": summary,
         "requires_review": requires_review,
+        "usage": usage,
         "events": [*state.get("events", []), "generate"],
     }
+
+
+async def node_generate(
+    state: RecommendationState, config: RunnableConfig | None = None
+) -> dict[str, Any]:
+    facts = state.get("facts") or []
+    hits = state.get("rule_hits") or []
+    emit_tokens = _should_emit_tokens(config)
+    writer = _stream_writer() if emit_tokens else None
+
+    if not facts and not hits:
+        summary = INSUFFICIENT_DATA_SUMMARY
+        if emit_tokens:
+            await _emit_text_tokens(writer, summary)
+        return _generate_result(state, summary, True, None)
+
+    requires_review = _deterministic_requires_review(facts, hits)
+
+    if not _llm_enabled():
+        summary, _ = template_generate(state)
+        if emit_tokens:
+            await _emit_text_tokens(writer, summary)
+        return _generate_result(state, summary, requires_review, None)
+
+    messages = build_generate_messages(state)
+
+    if emit_tokens:
+        summary = ""
+        usage: dict | None = None
+        _emit(writer, {"type": "generate_start"})
+        try:
+            async for kind, value in stream_chat(messages):
+                if kind == "token":
+                    text = str(value)
+                    summary += text
+                    _emit(writer, {"type": "token", "text": text})
+                elif kind == "usage":
+                    usage = value if isinstance(value, dict) else None
+        except LLMError:
+            log.exception("generate_stream_failed")
+            raise
+        if not summary.strip():
+            summary, _ = template_generate(state)
+            requires_review = True
+            usage = None
+            await _emit_text_tokens(writer, summary)
+            return _generate_result(state, summary, requires_review, usage)
+        _emit(writer, {"type": "generate_done", "usage": usage})
+        return _generate_result(state, summary, requires_review, usage)
+
+    try:
+        summary, usage = await complete_chat(messages)
+    except LLMError as exc:
+        log.warning("generate_fallback_template", reason=str(exc)[:300])
+        summary, _ = template_generate(state)
+        return _generate_result(state, summary, True, None)
+    if not str(summary).strip():
+        summary, _ = template_generate(state)
+        return _generate_result(state, summary, True, usage)
+    return _generate_result(state, summary, requires_review, usage)
 
 
 async def node_conditional_retrieve(state: RecommendationState) -> dict[str, Any]:

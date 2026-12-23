@@ -92,6 +92,7 @@ class Recommendation(BaseModel):
     sources: list[str] = []
     requires_review: bool = True
     generated_at: datetime
+    usage: dict | None = None
 
 
 class AuditEventIn(BaseModel):

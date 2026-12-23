@@ -19,6 +19,7 @@ class Settings(BaseSettings):
     llm_model: str = "deepseek-flash"
     llm_base_url: str = "https://api.deepseek.com"
     extraction_mode: Literal["stub", "llm"] = "stub"
+    generate_mode: Literal["llm", "template"] = "llm"
     llm_timeout_seconds: int = 30
     jwt_secret: str = "dev-secret"
     log_level: str = "INFO"

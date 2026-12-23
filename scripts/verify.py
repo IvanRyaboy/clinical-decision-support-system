@@ -1,7 +1,8 @@
 """Сквозная проверка поднятого стека (docker compose up): python scripts/verify.py
 
 Шаги: 1 health, 2 gateway /recommend, 3 SSE-стрим, 4 audit (цепочка хэшей),
-5 identity (JWT), 6 extraction (stub / llm). Выход с кодом 1 при первой ошибке.
+5 identity (JWT), 6 extraction (stub / llm), 7 SSE streaming generate.
+Выход с кодом 1 при первой ошибке.
 """
 
 import hashlib
@@ -54,7 +55,7 @@ def check_gateway() -> None:
         assert r.status_code == 200, f"recommend -> {r.status_code}: {r.text[:200]}"
         body = r.json()
     assert body["facts"], "recommend: нет фактов"
-    assert "Обнаружено фактов:" in body["summary"], body["summary"]
+    assert str(body.get("summary") or "").strip(), "recommend: пустой summary"
     assert isinstance(body["requires_review"], bool)
     ok(f"facts={len(body['facts'])} rule_hits={len(body['rule_hits'])}")
 
@@ -153,6 +154,60 @@ def check_extraction_modes() -> None:
     ok(f"extraction llm-mode: facts={len(facts)} model={body['model']} usage={usage}")
 
 
+def _parse_sse_events(lines: list[str]) -> list[tuple[str, dict]]:
+    events: list[tuple[str, dict]] = []
+    current_event: str | None = None
+    current_data: dict | None = None
+    for raw in lines:
+        line = raw.strip("\r")
+        if line.startswith("event:"):
+            current_event = line.split(":", 1)[1].strip()
+        elif line.startswith("data:"):
+            payload = json.loads(line.split(":", 1)[1].strip() or "{}")
+            current_data = payload if isinstance(payload, dict) else {"value": payload}
+        elif line == "":
+            if current_event:
+                events.append((current_event, current_data or {}))
+            current_event = None
+            current_data = None
+    if current_event:
+        events.append((current_event, current_data or {}))
+    return events
+
+
+def check_streaming() -> None:
+    print("=== 7. SSE streaming ===")
+    lines: list[str] = []
+    with httpx.Client(timeout=60.0) as client:
+        with client.stream(
+            "GET",
+            f"{GATEWAY}/recommend/stream",
+            params={"patient_id": PATIENT_ID, "text": "кашель"},
+        ) as r:
+            assert r.status_code == 200, f"stream -> {r.status_code}"
+            for line in r.iter_lines():
+                lines.append(line)
+    events = _parse_sse_events(lines)
+    names = [name for name, _ in events]
+    if "error" in names:
+        error = next(data for name, data in events if name == "error")
+        raise AssertionError(f"sse error: {error}")
+    generate_indexes = [
+        i
+        for i, (name, data) in enumerate(events)
+        if name == "step" and data.get("node") == "generate"
+    ]
+    assert generate_indexes, f"нет step generate: {events}"
+    token_indexes = [i for i, (name, _) in enumerate(events) if name == "token"]
+    assert token_indexes, f"нет token-событий: {names}"
+    assert generate_indexes[0] < token_indexes[0], (
+        f"step generate должен быть до первого token: {names}"
+    )
+    assert "done" in names, f"нет done: {names}"
+    assert names[-1] == "done" or names.index("done") > token_indexes[-1], names
+    ok(f"sse: step generate before token, {len(token_indexes)} tokens, done")
+
+
 def main() -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
@@ -163,6 +218,7 @@ def main() -> int:
         check_audit()
         check_identity()
         check_extraction_modes()
+        check_streaming()
     except (AssertionError, httpx.HTTPError) as exc:
         print(f"\nFAILED: {type(exc).__name__}: {exc}")
         return 1

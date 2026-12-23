@@ -143,6 +143,38 @@ curl.exe -i "$env:LLM_BASE_URL/models" -H "Authorization: Bearer $env:DEEPSEEK_A
   не склеиваются; факты без `source_span` не сравниваются.
 - `value` при поиске дублей не учитывается.
 
+## LLM generation (phase 6a)
+
+Gateway собирает рекомендацию узлом `node_generate`. Режим задаёт `GENERATE_MODE`:
+
+| Переменная | По умолчанию | Назначение |
+|---|---|---|
+| `GENERATE_MODE` | `llm` | `llm` или `template` |
+| `DEEPSEEK_API_KEY` | — | ключ LLM; при `GENERATE_MODE=llm` и пустом ключе — fallback на template с warning в логе |
+| `LLM_MODEL` | `deepseek-flash` | имя модели |
+| `LLM_BASE_URL` | `https://api.deepseek.com` | OpenAI-совместимый base URL (обычно с `/v1`) |
+
+- **`llm`** — свободный текст через `httpx` (`services/gateway/app/llm.py`), без pydantic-ai.
+  Non-stream `POST /recommend` вызывает `complete_chat` (`stream=false`).
+  `GET /recommend/stream` вызывает `{LLM_BASE_URL}/chat/completions` с `stream=true`,
+  `stream_options.include_usage=true` и `thinking: {"type": "disabled"}`.
+- **`template`** — прежний детерминированный шаблон фазы 3 (`template_generate`). Он же
+  fallback, если ключ пуст или non-stream вызов LLM завершился ошибкой.
+- В поток и в `summary` попадает только `delta.content`. Поле `reasoning_content` игнорируется.
+- Финальный usage-чанк приходит с `choices=[]` и обрабатывается отдельно, без обращения к
+  `choices[0]`. Если прокси отвечает 400 на `stream_options`, клиент один раз повторяет запрос
+  без этого поля (`usage` тогда может быть `null`).
+- SSE-контракт прежний: `step` / `token` / `done` / `error`. Событие `step generate` всегда
+  уходит до первого `token`. В `done` дополнительно может быть `usage`.
+- Промпт generate содержит только факты, сработавшие правила и retrieved-фрагменты — без
+  исходного текста пациента и без дозировок. Модель просят закончить фразой
+  «Требует проверки врачом». Флаг `requires_review` считает код: пустые факты, правило
+  `critical` или fallback после ошибки LLM.
+- Прокси Azati: `LLM_BASE_URL=https://llm.azati.ai/v1`, ключ в `DEEPSEEK_API_KEY` — от прокси.
+  Для прямого DeepSeek: `https://api.deepseek.com/v1` (или base, который требует провайдер) и
+  ключ DeepSeek. Проверка: `curl $LLM_BASE_URL/models -H "Authorization: Bearer $DEEPSEEK_API_KEY"`.
+- В логах gateway нет API-ключа и заголовка `Authorization`.
+
 ## Клиент
 
 Десктоп-клиент запускается на хосте (не в Docker) из корня репозитория:
@@ -184,6 +216,7 @@ curl http://localhost:8008/health   # identity
 ```bash
 pytest                       # без сети; реальные вызовы LLM отключены
 pytest -m integration_llm    # опционально: реальный DeepSeek (нужен DEEPSEEK_API_KEY)
+pytest tests/test_llm_stream_parse.py tests/test_gateway_stream.py -v  # generate/SSE без LLM
 ```
 
 ## Структура проекта
