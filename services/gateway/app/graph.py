@@ -61,6 +61,8 @@ _ADULT_EXCLUDE_TERMS = ("взросл",)
 _ADULT_AGE = 18
 
 
+# При добавлении нового параллельного узла: если он пишет в существующий ключ state
+# (events, facts, …) — проверь, что для этого ключа есть reducer; иначе LangGraph упадёт на join.
 def _merge_events(current: list[str] | None, update: list[str] | None) -> list[str]:
     """Склеивает events параллельных узлов; последовательный снимок заменяет целиком.
 

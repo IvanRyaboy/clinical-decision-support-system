@@ -356,7 +356,10 @@ Invoke-RestMethod -Method Post http://127.0.0.1:8003/search -ContentType 'applic
   `EHR_TIMEOUT_SECONDS`; по таймауту warning `ehr_connector_timeout`), считает возраст и передаёт `patient_age`, `patient_sex` в `RuleEvaluationRequest`. FHIR `gender`,
   отличный от `male`/`female`, превращается в `unknown`. При недоступном `ehr_connector`
   `/recommend` занимает ~5 с (таймаут EHR 2 с спрятан за LLM-извлечением), в здоровом
-  состоянии — ~4.2 с.
+  состоянии — ~4.2 с. `events` у параллельных узлов сливается reducer'ом `_merge_events`.
+  При добавлении нового параллельного узла: если он пишет в существующий ключ state
+  (`events`, `facts`, …) — проверь, что для этого ключа есть reducer; иначе LangGraph
+  упадёт на join.
 - `patient_age` и `patient_sex` есть в `Recommendation`, в SSE-событии `done` и в audit
   `recommendation_completed`.
 - Evaluator добавляет pseudo-facts `patient_age`, `patient_sex` в working facts. Это не derived
