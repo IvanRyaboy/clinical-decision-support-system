@@ -131,13 +131,37 @@ def test_parse_bp_variants(raw: object, expected: tuple[float, float] | None) ->
     assert _parse_bp(raw) == expected
 
 
+def _bp_ids(value: str) -> list[str]:
+    hits, _ = evaluate(RULESET, [_fact("blood_pressure", value=value)])
+    return _ids(hits)
+
+
 def test_hypertensive_crisis() -> None:
     hits, derived = evaluate(RULESET, [_fact("blood_pressure", value="180/120")])
-    hit = next(item for item in hits if item.rule_id == "hypertensive-crisis")
-    assert hit.severity == "critical"
-    assert "180/120" in hit.explanation
+    assert _ids(hits) == ["hypertensive-crisis"]
+    assert hits[0].severity == "critical"
+    assert "180/120" in hits[0].explanation
     assert derived == []
-    assert "fever-derived" not in _ids(hits)
+
+
+def test_hypertensive_crisis_or_systolic() -> None:
+    assert _bp_ids("200/90") == ["hypertensive-crisis"]
+
+
+def test_hypertensive_crisis_or_diastolic() -> None:
+    assert _bp_ids("170/125") == ["hypertensive-crisis"]
+
+
+def test_hypertensive_crisis_both() -> None:
+    assert _bp_ids("180/120") == ["hypertensive-crisis"]
+
+
+def test_crisis_systolic_boundary() -> None:
+    assert _bp_ids("180/119") == ["hypertensive-crisis"]
+
+
+def test_crisis_diastolic_boundary() -> None:
+    assert _bp_ids("179/120") == ["hypertensive-crisis"]
 
 
 def test_hypertensive_urgency() -> None:
@@ -146,20 +170,30 @@ def test_hypertensive_urgency() -> None:
     assert hits[0].severity == "warning"
 
 
+def test_hypertensive_urgency_isolated() -> None:
+    assert _bp_ids("165/105") == ["hypertensive-urgency"]
+
+
+def test_hypertensive_urgency_boundary_upper() -> None:
+    assert _bp_ids("179/119") == ["hypertensive-urgency"]
+
+
+def test_hypertensive_urgency_boundary_lower() -> None:
+    assert _bp_ids("160/100") == ["hypertensive-urgency"]
+
+
+def test_below_urgency() -> None:
+    assert _bp_ids("159/99") == []
+
+
 def test_bp_below_urgency() -> None:
-    hits, _ = evaluate(RULESET, [_fact("blood_pressure", value="150/95")])
-    assert hits == []
+    assert _bp_ids("150/95") == []
 
 
-def test_bp_ge_boundary() -> None:
-    hits, _ = evaluate(RULESET, [_fact("blood_pressure", value="180/119")])
-    assert _ids(hits) == ["hypertensive-urgency"]
-
-
-def test_bp_ge_exact() -> None:
-    # Правила не взаимоисключающие: urgency тоже срабатывает, но криз идёт первым.
-    hits, _ = evaluate(RULESET, [_fact("blood_pressure", value="180/120")])
-    assert _ids(hits) == ["hypertensive-crisis", "hypertensive-urgency"]
+def test_bp_ge_operator_still_works() -> None:
+    condition = RuleCondition(fact="blood_pressure", op="bp_ge", value="180/120")
+    assert _match_condition(condition, [_fact("blood_pressure", value="180/120")]) is not None
+    assert _match_condition(condition, [_fact("blood_pressure", value="200/90")]) is None
 
 
 @pytest.mark.parametrize("raw", ["н/д", "высокое", "180", "180/", None])
@@ -188,7 +222,7 @@ def test_bp_operator_thresholds(op: str, threshold: str | int, matches: bool) ->
 
 
 def test_ruleset_version_updated() -> None:
-    assert RULESET.ruleset_version == "0.8.1"
+    assert RULESET.ruleset_version == "0.8.2"
     assert len(RULESET.rules) == 11
 
 

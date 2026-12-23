@@ -1,5 +1,5 @@
 {
-  "ruleset_version": "0.8.1",
+  "ruleset_version": "0.8.2",
   "created_at": "2025-01-01",
   "description": "Синтетический базовый набор правил CDSS для dev/тестов",
   "rules": [
@@ -50,11 +50,12 @@
       "severity": "critical",
       "priority": 0,
       "when": {
-        "all": [
-          {"fact": "blood_pressure", "op": "bp_ge", "value": "180/120", "assertion_status": "present"}
+        "any": [
+          {"fact": "blood_pressure", "op": "bp_systolic_ge", "value": 180, "assertion_status": "present"},
+          {"fact": "blood_pressure", "op": "bp_diastolic_ge", "value": 120, "assertion_status": "present"}
         ]
       },
-      "explanation": "АД {value} мм рт.ст. ≥ 180/120 — гипертонический криз. Требуется экстренная оценка поражения органов-мишеней (неврология, кардиология, почечная функция) и неотложная терапия.",
+      "explanation": "АД {value} мм рт.ст. (систолическое ≥ 180 или диастолическое ≥ 120) — гипертонический криз. Требуется экстренная оценка поражения органов-мишеней (неврология, кардиология, почечная функция) и неотложная терапия.",
       "sources": ["Синтетическая сводка CDSS: Гипертонический криз"]
     },
     {
@@ -65,7 +66,9 @@
       "when": {
         "all": [
           {"fact": "blood_pressure", "op": "bp_systolic_ge", "value": 160, "assertion_status": "present"},
-          {"fact": "blood_pressure", "op": "bp_diastolic_ge", "value": 100, "assertion_status": "present"}
+          {"fact": "blood_pressure", "op": "bp_systolic_lt", "value": 180, "assertion_status": "present"},
+          {"fact": "blood_pressure", "op": "bp_diastolic_ge", "value": 100, "assertion_status": "present"},
+          {"fact": "blood_pressure", "op": "bp_diastolic_lt", "value": 120, "assertion_status": "present"}
         ]
       },
       "explanation": "АД {value} мм рт.ст. — повышение ≥ 160/100 без критериев криза. Требуется контроль АД и оценка приверженности терапии.",

@@ -421,6 +421,8 @@ def check_rules_cases(token: str | None) -> None:
         ("диагноз пневмония", ["pneumonia-antibiotics-info"], False),
         ("АД 180/120, головная боль", ["hypertensive-crisis"], True),
         ("АД 165/105", ["hypertensive-urgency"], False),
+        ("АД 200/90", ["hypertensive-crisis"], True),
+        ("АД 170/125", ["hypertensive-crisis"], True),
     ]
     with httpx.Client(timeout=90.0) as client:
         health = client.get("http://127.0.0.1:8002/health")
@@ -450,6 +452,10 @@ def check_rules_cases(token: str | None) -> None:
                     assert eid in rule_ids, (
                         f"expected rule_id {eid} not in hits for '{text}'; got {rule_ids}"
                     )
+            if "hypertensive-crisis" in expected_ids:
+                assert "hypertensive-urgency" not in rule_ids, (
+                    f"urgency must not fire together with crisis for '{text}': {rule_ids}"
+                )
             if expect_critical:
                 assert any(hit.get("severity") == "critical" for hit in hits), (
                     f"expected critical hit for '{text}'; got severities "

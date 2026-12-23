@@ -24,7 +24,9 @@ class RuleCondition(BaseModel):
         "bp_systolic_lt",
         "bp_diastolic_ge",
         "bp_diastolic_lt",
-        "bp_ge",  # оба: систолическое >= И диастолическое >=
+        # bp_ge = оба >= target; для криза не используется (криз — «или»),
+        # оставлен для других правил.
+        "bp_ge",
     ] = "=="
     value: str | float | int | bool | list[str | float | int] | None = None
     assertion_status: Literal["present", "absent", "possible", "conditional"] | None = None
