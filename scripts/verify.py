@@ -2,7 +2,8 @@
 
 Шаги: health, auth, login, gateway /recommend, SSE-стрим, audit (цепочка хэшей),
 audit actor_id, identity (JWT), extraction (stub / llm), SSE streaming generate,
-retrieval (hybrid search), recommend с источниками (нужен выполненный ingest).
+retrieval (hybrid search), recommend с источниками (нужен выполненный ingest),
+rules DSL (derived facts, 9 правил).
 Выход с кодом 1 при первой ошибке.
 """
 
@@ -157,7 +158,14 @@ def check_gateway(token: str | None) -> None:
     assert body["facts"], "recommend: нет фактов"
     assert str(body.get("summary") or "").strip(), "recommend: пустой summary"
     assert isinstance(body["requires_review"], bool)
-    ok(f"facts={len(body['facts'])} rule_hits={len(body['rule_hits'])}")
+    hits = body.get("rule_hits") or []
+    canonicals = {fact.get("canonical_entity") for fact in body["facts"]}
+    if "body_temperature" in canonicals:
+        rule_ids = [hit.get("rule_id") for hit in hits]
+        assert "fever-derived" in rule_ids, (
+            f"recommend: ожидался fever-derived при body_temperature, hits={rule_ids}"
+        )
+    ok(f"facts={len(body['facts'])} rule_hits={len(hits)}")
 
 
 def check_stream(token: str | None) -> None:
@@ -232,6 +240,9 @@ def check_audit_actor(token: str | None) -> None:
         payload = completed.get("payload") or {}
         if _LOGIN_EMAIL:
             assert payload.get("email") == _LOGIN_EMAIL, payload
+        evaluation = payload.get("rule_evaluation") or {}
+        assert "ruleset_version" in evaluation, payload
+        assert isinstance(evaluation.get("hits"), list), payload
     else:
         assert actor_id != "system", f"actor_id={actor_id!r}"
     ok(f"audit actor_id={actor_id}")
@@ -337,6 +348,8 @@ def check_streaming(token: str | None) -> None:
     )
     assert "done" in names, f"нет done: {names}"
     assert names[-1] == "done" or names.index("done") > token_indexes[-1], names
+    done_payload = next(data for name, data in events if name == "done")
+    assert isinstance(done_payload.get("hits"), list), f"done без hits: {done_payload}"
     ok(f"sse: step generate before token, {len(token_indexes)} tokens, done")
 
 
@@ -382,6 +395,56 @@ def check_recommend_with_rag(token: str | None) -> None:
     ok(f"recommend with rag: sources={len(sources)}")
 
 
+def check_rules_cases(token: str | None) -> None:
+    print("=== 13. Rules (DSL, derived facts) ===")
+    cases = [
+        ("кашель 3 дня, температура 38.5", ["fever-derived"], False),
+        ("температура 37.2, кашель", [], False),
+        ("АД 120/80, ЧСС 72", [], False),
+        ("принимает парацетамол, печёночная недостаточность", ["paracetamol-liver-critical"], True),
+        ("принимает ибупрофен, жк кровотечение", ["ibuprofen-gi-critical"], True),
+        ("диагноз пневмония", ["pneumonia-antibiotics-info"], False),
+    ]
+    with httpx.Client(timeout=90.0) as client:
+        health = client.get("http://127.0.0.1:8002/health")
+        assert health.status_code == 200, f"rules /health -> {health.status_code}"
+        health_body = health.json()
+        assert health_body.get("status") == "ok", health_body
+        checks = health_body.get("checks") or {}
+        assert checks.get("ruleset_loaded") is True, checks
+        assert checks.get("rules_count") == 9, checks
+        listed = client.get("http://127.0.0.1:8002/rules")
+        assert listed.status_code == 200, f"GET /rules -> {listed.status_code}: {listed.text[:200]}"
+        rules = listed.json().get("rules") or []
+        assert len(rules) == 9, f"GET /rules: ожидалось 9 правил, получено {len(rules)}"
+
+        for text, expected_ids, expect_critical in cases:
+            r = client.post(
+                f"{GATEWAY}/recommend",
+                json={"patient_id": PATIENT_ID, "text": text},
+                headers=_auth_headers(token),
+            )
+            assert r.status_code == 200, f"recommend failed for '{text}': {r.status_code}"
+            body = r.json()
+            hits = body.get("rule_hits") or []
+            rule_ids = [hit.get("rule_id") for hit in hits]
+            if expected_ids:
+                for eid in expected_ids:
+                    assert eid in rule_ids, (
+                        f"expected rule_id {eid} not in hits for '{text}'; got {rule_ids}"
+                    )
+            if expect_critical:
+                assert any(hit.get("severity") == "critical" for hit in hits), (
+                    f"expected critical hit for '{text}'; got severities "
+                    f"{[hit.get('severity') for hit in hits]}"
+                )
+            if not expected_ids and not expect_critical:
+                assert not any(hit.get("severity") == "critical" for hit in hits), (
+                    f"unexpected critical hit for '{text}': {rule_ids}"
+                )
+    ok(f"rules cases: {len(cases)} passed")
+
+
 def main() -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
@@ -398,6 +461,7 @@ def main() -> int:
         check_streaming(token)
         check_retrieval()
         check_recommend_with_rag(token)
+        check_rules_cases(token)
     except (AssertionError, httpx.HTTPError) as exc:
         print(f"\nFAILED: {type(exc).__name__}: {exc}")
         return 1

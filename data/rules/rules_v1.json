@@ -1,0 +1,129 @@
+{
+  "ruleset_version": "0.8.0",
+  "created_at": "2025-01-01",
+  "description": "Синтетический базовый набор правил CDSS для dev/тестов",
+  "rules": [
+    {
+      "id": "paracetamol-liver-critical",
+      "version": "1.0.0",
+      "severity": "critical",
+      "priority": 1,
+      "when": {
+        "all": [
+          {"fact": "medication", "op": "==", "value": "paracetamol", "assertion_status": "present"},
+          {"fact": "diagnosis", "op": "==", "value": "liver_failure", "assertion_status": "present"}
+        ]
+      },
+      "explanation": "Парацетамол противопоказан при печёночной недостаточности.",
+      "sources": ["Синтетическая сводка CDSS: Парацетамол"]
+    },
+    {
+      "id": "ibuprofen-gi-critical",
+      "version": "1.0.0",
+      "severity": "critical",
+      "priority": 1,
+      "when": {
+        "all": [
+          {"fact": "medication", "op": "==", "value": "ibuprofen", "assertion_status": "present"},
+          {"fact": "diagnosis", "op": "==", "value": "gi_bleeding", "assertion_status": "present"}
+        ]
+      },
+      "explanation": "Ибупрофен противопоказан при желудочно-кишечном кровотечении / язвенной болезни в анамнезе.",
+      "sources": ["Синтетическая сводка CDSS: Ибупрофен"]
+    },
+    {
+      "id": "hypoxia-hospitalization",
+      "version": "1.0.0",
+      "severity": "critical",
+      "priority": 5,
+      "when": {
+        "all": [
+          {"fact": "oxygen_saturation", "op": "<", "value": 93, "assertion_status": "present"}
+        ]
+      },
+      "explanation": "SpO2 {value}% < 93% — показана оценка для госпитализации и кислородотерапии.",
+      "sources": ["Синтетическая сводка CDSS: Одышка"]
+    },
+    {
+      "id": "fever-derived",
+      "version": "1.0.0",
+      "severity": "info",
+      "priority": 10,
+      "when": {
+        "all": [
+          {"fact": "body_temperature", "op": ">=", "value": 38.0, "assertion_status": "present"}
+        ]
+      },
+      "emit": {"entity": "fever_present", "value": true, "unit": null},
+      "explanation": "Температура тела {value} °C ≥ 38.0 — выведена лихорадка",
+      "sources": ["Синтетическая сводка CDSS: Лихорадка у взрослых"]
+    },
+    {
+      "id": "fever-prolonged-info",
+      "version": "1.0.0",
+      "severity": "info",
+      "priority": 20,
+      "when": {
+        "all": [
+          {"fact": "fever_present", "op": "==", "value": true, "assertion_status": "present"}
+        ]
+      },
+      "explanation": "Лихорадка выявлена. Если длительность > 3 недель без очага — обследование на инфекционный эндокардит, туберкулёз, онкологию и системные заболевания соединительной ткани.",
+      "sources": ["Синтетическая сводка CDSS: Лихорадка у взрослых"]
+    },
+    {
+      "id": "uri-no-antibiotics-warning",
+      "version": "1.0.0",
+      "severity": "warning",
+      "priority": 25,
+      "when": {
+        "all": [
+          {"fact": "diagnosis", "op": "==", "value": "uri", "assertion_status": "present"},
+          {"fact": "medication", "op": "==", "value": "antibiotic", "assertion_status": "present"}
+        ]
+      },
+      "explanation": "ОРВИ имеет вирусную этиологию — антибиотики не показаны.",
+      "sources": ["Синтетическая сводка CDSS: ОРВИ"]
+    },
+    {
+      "id": "pneumonia-antibiotics-info",
+      "version": "1.0.0",
+      "severity": "info",
+      "priority": 30,
+      "when": {
+        "all": [
+          {"fact": "diagnosis", "op": "==", "value": "pneumonia", "assertion_status": "present"}
+        ]
+      },
+      "explanation": "Пневмония подтверждена — показана оценка тяжести (CRB-65) и антибактериальная терапия по протоколу.",
+      "sources": ["Синтетическая сводка CDSS: Пневмония"]
+    },
+    {
+      "id": "fever-cough-workup-info",
+      "version": "1.0.0",
+      "severity": "info",
+      "priority": 35,
+      "when": {
+        "all": [
+          {"fact": "fever_present", "op": "==", "value": true, "assertion_status": "present"},
+          {"fact": "cough", "op": "==", "value": null, "assertion_status": "present"}
+        ]
+      },
+      "explanation": "Лихорадка + кашель — дифференциальная диагностика ОРВИ / пневмонии, оценить CRB-65.",
+      "sources": ["Синтетическая сводка CDSS: Кашель", "Синтетическая сводка CDSS: Пневмония"]
+    },
+    {
+      "id": "aspirin-reye-info",
+      "version": "1.0.0",
+      "severity": "info",
+      "priority": 40,
+      "when": {
+        "all": [
+          {"fact": "medication", "op": "==", "value": "aspirin", "assertion_status": "present"}
+        ]
+      },
+      "explanation": "Аспирин противопоказан детям до 15 лет (риск синдрома Рея).",
+      "sources": ["Синтетическая сводка CDSS: Аспирин"]
+    }
+  ]
+}

@@ -8,13 +8,13 @@ from pydantic import BaseModel, Field
 class HealthStatus(BaseModel):
     service: str
     status: Literal["ok", "degraded", "down"]
-    checks: dict[str, bool] = {}
+    checks: dict[str, Any] = {}
     version: str = "0.1.0"
 
 
 class ClinicalFact(BaseModel):
     entity: str
-    value: str | float | None = None
+    value: str | float | bool | None = None
     unit: str | None = None
     assertion_status: Literal["present", "absent", "possible", "conditional"] = "present"
     evidence_quote: str | None = None
@@ -50,6 +50,9 @@ class RuleHit(BaseModel):
     severity: Literal["info", "warning", "critical"]
     explanation: str
     supporting_facts: list[ClinicalFact] = []
+    rule_version: str = "1.0.0"
+    # Например {"matched_facts": [{"entity": "body_temperature", "value": 38.5, ...}]}
+    trace: dict | None = None
 
 
 class RuleEvaluationRequest(BaseModel):
@@ -60,6 +63,8 @@ class RuleEvaluationRequest(BaseModel):
 class RuleEvaluationResult(BaseModel):
     request_id: UUID = Field(default_factory=uuid4)
     hits: list[RuleHit] = []
+    derived_facts: list[ClinicalFact] = []
+    ruleset_version: str = "0.0.0"
 
 
 class RetrievalRequest(BaseModel):
@@ -100,6 +105,7 @@ class Recommendation(BaseModel):
     requires_review: bool = True
     generated_at: datetime
     usage: dict | None = None
+    ruleset_version: str | None = None
 
 
 class AuditEventIn(BaseModel):

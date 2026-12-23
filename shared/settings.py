@@ -24,6 +24,8 @@ class Settings(BaseSettings):
     jwt_secret: str = "dev-secret"
     auth_required: bool = True
     log_level: str = "INFO"
+    ruleset_path: str = "/app/data/rules/rules_v1.json"
+    fever_threshold_celsius: float = 38.0
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 

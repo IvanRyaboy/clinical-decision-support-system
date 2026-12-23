@@ -175,8 +175,19 @@ class RecommendPanel(QWidget):
                     summary += str(data.get("text") or "")
                     self.summary_edit.setPlainText(summary)
                 elif event == "done":
+                    text = summary.strip()
+                    hits = data.get("hits") or []
+                    if hits:
+                        lines = ["", "Правила:"]
+                        for hit in hits:
+                            rule_id = hit.get("rule_id", "")
+                            severity = hit.get("severity", "")
+                            explanation = hit.get("explanation", "")
+                            lines.append(f"  • {rule_id} ({severity}): {explanation}")
+                        text = f"{text}\n" + "\n".join(lines)
                     if data.get("requires_review"):
-                        self.summary_edit.setPlainText(f"{summary.strip()}\n\n{_REVIEW_NOTICE}")
+                        text = f"{text}\n\n{_REVIEW_NOTICE}"
+                    self.summary_edit.setPlainText(text)
                     self._show_sources(data.get("sources") or [])
         except Exception as exc:
             self.stream_log.append(f"→ error: {exc}")

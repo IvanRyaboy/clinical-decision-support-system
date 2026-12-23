@@ -44,10 +44,24 @@ EXTRACT_FACTS = [
 ]
 RULE_HITS = [
     {
-        "rule_id": "stub-fever-rule",
+        "rule_id": "fever-derived",
+        "rule_version": "1.0.0",
         "severity": "info",
-        "explanation": "Stub rule: fever detected",
+        "explanation": "Температура тела 38.5 °C ≥ 38.0 — выведена лихорадка",
         "supporting_facts": [EXTRACT_FACTS[1]],
+    }
+]
+DERIVED_FACTS = [
+    {
+        "entity": "fever_present",
+        "canonical_entity": "fever_present",
+        "value": True,
+        "unit": None,
+        "assertion_status": "present",
+        "evidence_quote": "derived:fever-derived",
+        "confidence": 1.0,
+        "code": None,
+        "code_system": None,
     }
 ]
 
@@ -91,7 +105,12 @@ def _payload_for(url: str) -> dict[str, Any]:
     if "/extract" in url:
         return {"request_id": str(uuid4()), "facts": EXTRACT_FACTS, "model": "stub-extraction"}
     if "/evaluate" in url:
-        return {"request_id": str(uuid4()), "hits": RULE_HITS}
+        return {
+            "request_id": str(uuid4()),
+            "hits": RULE_HITS,
+            "derived_facts": DERIVED_FACTS,
+            "ruleset_version": "0.8.0",
+        }
     if "/search" in url:
         return {"request_id": str(uuid4()), "chunks": RETRIEVED_CHUNKS}
     if "/event" in url:
@@ -189,6 +208,8 @@ def _assert_stream_contract(events: list[tuple[str, dict[str, Any]]]) -> None:
     sources = events[-1][1]["sources"]
     assert isinstance(sources, list)
     assert all(isinstance(source, str) and source for source in sources)
+    hits = events[-1][1]["hits"]
+    assert isinstance(hits, list)
 
 
 @pytest.mark.parametrize(
@@ -259,6 +280,9 @@ async def test_stream_template_event_order(
         {"configurable": {"thread_id": "00000000-0000-0000-0000-000000000001"}}
     )
     assert len(snapshot.values["retrieved"]) == len(RETRIEVED_CHUNKS)
+    assert snapshot.values["derived_facts"]
+    assert snapshot.values["derived_facts"][0]["canonical_entity"] == "fever_present"
+    assert snapshot.values["ruleset_version"] == "0.8.0"
 
 
 async def test_recommend_returns_unique_sources_and_prompts_with_chunks(
@@ -286,6 +310,8 @@ async def test_recommend_returns_unique_sources_and_prompts_with_chunks(
         "section": "Диагностика",
         "text": "Лихорадка — 38,0 °C и выше.",
     }
+    assert prompt["derived_facts"][0]["canonical_entity"] == "fever_present"
+    assert "derived_facts" in seen[0][0]["content"]
 
 
 @pytest.mark.parametrize("failure", ["connect", "status_500"])
@@ -418,3 +444,50 @@ async def test_recommend_rag_real_llm(token: str) -> None:
     body = response.json()
     assert body["sources"], "sources пуст: выполнен ли ingest?"
     assert any(source in body["summary"] for source in body["sources"]), body["summary"]
+
+
+@pytest.mark.integration_llm
+@pytest.mark.skipif(
+    not settings.deepseek_api_key or "replace-me" in settings.deepseek_api_key,
+    reason="DEEPSEEK_API_KEY не задан",
+)
+async def test_recommend_fever_derived_real_llm(token: str) -> None:
+    async with httpx.AsyncClient(timeout=90.0) as client:
+        response = await client.post(
+            f"{_live_gateway_url()}/recommend",
+            json={
+                "patient_id": "00000000-0000-0000-0000-000000000001",
+                "text": "кашель 3 дня, температура 38.5",
+            },
+            headers={"Authorization": f"Bearer {token}"},
+        )
+    assert response.status_code == 200, response.text[:200]
+    hits = response.json().get("rule_hits") or []
+    rule_ids = [hit.get("rule_id") for hit in hits]
+    assert hits, "hits пуст: extraction не вернул факты?"
+    assert "fever-derived" in rule_ids, f"нет fever-derived: {rule_ids}"
+
+
+@pytest.mark.integration_llm
+@pytest.mark.skipif(
+    not settings.deepseek_api_key or "replace-me" in settings.deepseek_api_key,
+    reason="DEEPSEEK_API_KEY не задан",
+)
+async def test_recommend_paracetamol_liver_real_llm(token: str) -> None:
+    async with httpx.AsyncClient(timeout=90.0) as client:
+        response = await client.post(
+            f"{_live_gateway_url()}/recommend",
+            json={
+                "patient_id": "00000000-0000-0000-0000-000000000001",
+                "text": "принимает парацетамол, печёночная недостаточность",
+            },
+            headers={"Authorization": f"Bearer {token}"},
+        )
+    assert response.status_code == 200, response.text[:200]
+    hits = response.json().get("rule_hits") or []
+    match = next((hit for hit in hits if hit.get("rule_id") == "paracetamol-liver-critical"), None)
+    assert match is not None, (
+        "нет paracetamol-liver-critical: extraction не извлёк paracetamol/liver_failure? "
+        f"facts={response.json().get('facts')} hits={hits}"
+    )
+    assert match.get("severity") == "critical"

@@ -89,6 +89,7 @@ def recommendation_from_state(
         requires_review=bool(state.get("requires_review")),
         generated_at=datetime.now(timezone.utc),
         usage=usage,
+        ruleset_version=state.get("ruleset_version"),
     )
 
 
@@ -107,6 +108,18 @@ async def emit_audit(patient_id: str, state: dict[str, Any]) -> None:
             "facts_count": len(state.get("facts") or []),
             "hits_count": len(state.get("rule_hits") or []),
             "usage": state.get("usage"),
+            "rule_evaluation": {
+                "ruleset_version": state.get("ruleset_version"),
+                "hit_count": len(state.get("rule_hits") or []),
+                "hits": [
+                    {
+                        "rule_id": hit.get("rule_id"),
+                        "rule_version": hit.get("rule_version"),
+                        "severity": hit.get("severity"),
+                    }
+                    for hit in (state.get("rule_hits") or [])
+                ],
+            },
         },
     )
     try:
@@ -166,6 +179,7 @@ async def recommend_legacy(
         sources=[],
         requires_review=True,
         generated_at=datetime.now(timezone.utc),
+        ruleset_version=rule_result.ruleset_version,
     )
 
 
@@ -273,6 +287,7 @@ async def recommend_stream(
                     "requires_review": recommendation.requires_review,
                     "usage": recommendation.usage,
                     "sources": recommendation.sources,
+                    "hits": list(merged.get("rule_hits") or []),
                 },
             )
         except Exception as exc:

@@ -1,0 +1,108 @@
+"""JSON DSL экспертных правил: схема, загрузка и валидация ruleset."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field, ValidationError
+
+
+class RuleCondition(BaseModel):
+    fact: str
+    op: Literal["==", "!=", ">=", ">", "<=", "<", "in"] = "=="
+    value: str | float | int | bool | list[str | float | int] | None = None
+    assertion_status: Literal["present", "absent", "possible", "conditional"] | None = None
+    # assertion_status=None → любой статус
+    # value=None при op="==" → проверять только существование факта с этим entity и assertion_status
+
+
+class RuleWhen(BaseModel):
+    all: list[RuleCondition] = Field(default_factory=list)
+    any: list[RuleCondition] = Field(default_factory=list)
+
+
+class RuleEmit(BaseModel):
+    entity: str
+    value: str | float | bool | None = None
+    unit: str | None = None
+
+
+class Rule(BaseModel):
+    id: str
+    version: str = "1.0.0"
+    severity: Literal["info", "warning", "critical"]
+    priority: int = 100
+    when: RuleWhen
+    emit: RuleEmit | None = None  # если задан — derived rule
+    explanation: str
+    sources: list[str] = Field(default_factory=list)
+
+
+class Ruleset(BaseModel):
+    ruleset_version: str
+    created_at: str | None = None
+    description: str | None = None
+    rules: list[Rule]
+
+
+def _format_validation_error(exc: ValidationError, raw: dict[str, Any] | None) -> str:
+    parts: list[str] = []
+    rules = (raw or {}).get("rules") if isinstance(raw, dict) else None
+    for err in exc.errors():
+        loc = err.get("loc") or ()
+        field = ".".join(str(item) for item in loc)
+        rule_hint = ""
+        if (
+            len(loc) >= 2
+            and loc[0] == "rules"
+            and isinstance(loc[1], int)
+            and isinstance(rules, list)
+        ):
+            idx = loc[1]
+            if 0 <= idx < len(rules) and isinstance(rules[idx], dict):
+                rule_id = rules[idx].get("id") or f"#{idx}"
+                rule_hint = f"правило {rule_id}: "
+        parts.append(f"{rule_hint}поле {field}: {err.get('msg')}")
+    return "; ".join(parts) or str(exc)
+
+
+def load_ruleset(path: str) -> Ruleset:
+    """Читает JSON, валидирует схемой и проверяет уникальность rule.id."""
+    file_path = Path(path)
+    try:
+        text = file_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise RuntimeError(f"не удалось прочитать ruleset {path}: {exc}") from exc
+
+    try:
+        raw = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"ruleset {path} содержит невалидный JSON: {exc}") from exc
+
+    if not isinstance(raw, dict):
+        raise RuntimeError(f"ruleset {path}: ожидался JSON-объект, получено {type(raw).__name__}")
+
+    try:
+        ruleset = Ruleset.model_validate(raw)
+    except ValidationError as exc:
+        raise RuntimeError(
+            f"ruleset {path} не прошёл валидацию: {_format_validation_error(exc, raw)}"
+        ) from exc
+
+    seen: set[str] = set()
+    duplicates: list[str] = []
+    for rule in ruleset.rules:
+        if not isinstance(rule.priority, int):
+            raise RuntimeError(f"правило {rule.id}: priority должен быть int")
+        if rule.id in seen:
+            duplicates.append(rule.id)
+        seen.add(rule.id)
+    if duplicates:
+        uniq = ", ".join(sorted(set(duplicates)))
+        raise RuntimeError(f"ruleset {path}: неуникальные rule.id: {uniq}")
+
+    if not ruleset.rules:
+        raise RuntimeError(f"ruleset {path}: список rules пуст")
+    return ruleset

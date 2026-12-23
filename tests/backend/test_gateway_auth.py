@@ -33,9 +33,9 @@ EXTRACT_FACTS = [
 ]
 RULE_HITS = [
     {
-        "rule_id": "stub-fever-rule",
+        "rule_id": "fever-derived",
         "severity": "info",
-        "explanation": "Stub rule",
+        "explanation": "fever derived",
         "supporting_facts": [],
     }
 ]

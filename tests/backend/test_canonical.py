@@ -31,6 +31,11 @@ def _fact(entity: str, **kwargs: Any) -> ClinicalFact:
         ("температура", "body_temperature"),
         ("SpO₂", "oxygen_saturation"),
         ("ЧДД", "respiratory_rate"),
+        ("печёночная недостаточность", "liver_failure"),
+        ("цирроз", "liver_failure"),
+        ("желудочно-кишечное кровотечение", "gi_bleeding"),
+        ("амоксициллин", "antibiotic"),
+        ("сатурация", "oxygen_saturation"),
     ],
 )
 def test_canonicalize_known_aliases(raw: str, expected: str) -> None:

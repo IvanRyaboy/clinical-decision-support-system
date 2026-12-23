@@ -48,11 +48,27 @@ CANONICAL_MAP: dict[str, str] = {
     "ибупрофен": "ibuprofen",
     "аспирин": "aspirin",
     "ацетилсалициловая кислота": "aspirin",
+    # Класс «антибиотик»: грубая эвристика, ATC-маппинг — фаза 10.
+    "антибиотик": "antibiotic",
+    "антибиотики": "antibiotic",
+    "амоксициллин": "antibiotic",
+    "азитромицин": "antibiotic",
+    "цефтриаксон": "antibiotic",
     # Диагнозы
     "орви": "uri",
+    "острая респираторная вирусная инфекция": "uri",
     "пневмония": "pneumonia",
     "гипертоническая болезнь": "hypertension",
     "гипертония": "hypertension",
+    "печеночная недостаточность": "liver_failure",
+    "цирроз": "liver_failure",
+    "liver failure": "liver_failure",
+    "жкт кровотечение": "gi_bleeding",
+    "жк кровотечение": "gi_bleeding",
+    "желудочно-кишечное кровотечение": "gi_bleeding",
+    "желудочно кишечное кровотечение": "gi_bleeding",
+    "gi bleeding": "gi_bleeding",
+    "язвенная болезнь": "gi_bleeding",
 }
 
 _CANONICAL_NAMES = frozenset(CANONICAL_MAP.values())

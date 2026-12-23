@@ -36,6 +36,8 @@ GENERATE_SYSTEM_PROMPT = (
     "Сформируй краткое резюме для врача (до ~150 слов, по-русски) строго на основе "
     "переданных структурированных фактов, сработавших правил и найденных источников. "
     "Не придумывай факты и диагнозы, которых нет во входных данных. "
+    "derived_facts — выводы правил (например, fever_present по порогу температуры); "
+    "учитывай их как подтверждённые, если explanation правила клинически обосновывает. "
     "Учитывай assertion_status: факты со статусом absent/possible/conditional не подавай "
     "как подтверждённые. Если данных недостаточно — прямо скажи об этом. "
     "Если есть критическое правило — явно укажи необходимость срочного пересмотра врачом. "
@@ -62,6 +64,8 @@ class RecommendationState(TypedDict):
     input_text: str
     facts: list[dict]
     rule_hits: list[dict]
+    derived_facts: list[dict]
+    ruleset_version: str | None
     retrieved: list[dict]
     summary: str
     requires_review: bool
@@ -83,6 +87,8 @@ def initial_state(
         "input_text": text,
         "facts": [],
         "rule_hits": [],
+        "derived_facts": [],
+        "ruleset_version": None,
         "retrieved": [],
         "summary": "",
         "requires_review": False,
@@ -119,14 +125,27 @@ async def node_extract(state: RecommendationState) -> dict[str, Any]:
 async def node_evaluate_rules(state: RecommendationState) -> dict[str, Any]:
     facts = [ClinicalFact.model_validate(item) for item in state.get("facts", [])]
     request = RuleEvaluationRequest(patient_id=state["patient_id"], facts=facts)
-    payload = await _post_json(
-        f"{settings.rules_url}/evaluate",
-        request.model_dump(mode="json"),
-    )
-    result = RuleEvaluationResult.model_validate(payload)
+    events = [*state.get("events", []), "rules"]
+    try:
+        payload = await _post_json(
+            f"{settings.rules_url}/evaluate",
+            request.model_dump(mode="json"),
+        )
+        result = RuleEvaluationResult.model_validate(payload)
+    except (httpx.HTTPError, ValueError) as exc:
+        # Rules — best-effort: рекомендация формируется и без сработавших правил.
+        log.warning("rules_failed", error=repr(exc)[:300])
+        return {
+            "rule_hits": [],
+            "derived_facts": [],
+            "ruleset_version": None,
+            "events": events,
+        }
     return {
         "rule_hits": [hit.model_dump(mode="json") for hit in result.hits],
-        "events": [*state.get("events", []), "rules"],
+        "derived_facts": [fact.model_dump(mode="json") for fact in result.derived_facts],
+        "ruleset_version": result.ruleset_version,
+        "events": events,
     }
 
 
@@ -221,6 +240,17 @@ def build_generate_messages(state: RecommendationState) -> list[dict[str, str]]:
         }
         for fact in (state.get("facts") or [])
     ]
+    derived_payload = [
+        {
+            "canonical_entity": fact.get("canonical_entity"),
+            "entity": fact.get("entity"),
+            "value": fact.get("value"),
+            "unit": fact.get("unit"),
+            "assertion_status": fact.get("assertion_status"),
+            "confidence": fact.get("confidence"),
+        }
+        for fact in (state.get("derived_facts") or [])
+    ]
     hits_payload = [
         {
             "rule_id": hit.get("rule_id"),
@@ -241,6 +271,7 @@ def build_generate_messages(state: RecommendationState) -> list[dict[str, str]]:
         )
     user_payload = {
         "facts": facts_payload,
+        "derived_facts": derived_payload,
         "rule_hits": hits_payload,
         "retrieved": retrieved_payload,
     }

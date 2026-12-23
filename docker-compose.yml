@@ -58,6 +58,16 @@ services:
   rules:
     <<: *service-base
     command: uvicorn services.rules.app.main:app --host 0.0.0.0 --port 8002 --reload
+    # YAML merge не объединяет списки: базовые тома + read-only ruleset из git.
+    volumes:
+      - ./services:/app/services
+      - ./shared:/app/shared
+      - ./migrations:/app/migrations
+      - ./alembic.ini:/app/alembic.ini
+      - ./tests:/app/tests
+      - ./scripts:/app/scripts
+      - ./data:/app/data
+      - ./data/rules:/app/data/rules:ro
     ports:
       - "8002:8002"
 

@@ -36,9 +36,9 @@ EXTRACT_FACTS = [
 ]
 RULE_HITS = [
     {
-        "rule_id": "stub-fever-rule",
+        "rule_id": "fever-derived",
         "severity": "info",
-        "explanation": "Stub rule: fever detected",
+        "explanation": "Температура тела 38.5 °C ≥ 38.0 — выведена лихорадка",
         "supporting_facts": [EXTRACT_FACTS[1]],
     }
 ]

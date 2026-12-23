@@ -1,0 +1,180 @@
+"""Однопроходный evaluator: derived rules → action rules, без Rete/forward chaining."""
+
+from __future__ import annotations
+
+from shared.schemas import ClinicalFact, RuleHit
+
+from .dsl import Rule, RuleCondition, Ruleset
+
+# Extraction канонизирует препараты и диагнозы в свои имена (paracetamol, pneumonia),
+# а DSL-условия пишут fact="medication"|"diagnosis" и value=<canonical>.
+_ROLE_FACTS = frozenset({"medication", "diagnosis"})
+
+
+def _fact_entity(fact: ClinicalFact) -> str:
+    return str(fact.canonical_entity or fact.entity or "")
+
+
+def _values_equal(left: object, right: object) -> bool:
+    if left == right:
+        return True
+    if isinstance(left, bool) or isinstance(right, bool):
+        return False
+    try:
+        return float(left) == float(right)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return str(left) == str(right)
+
+
+def _role_matches(cond: RuleCondition, fact: ClinicalFact) -> bool:
+    """Сопоставить условие medication/diagnosis с canonical_entity факта."""
+    entity = _fact_entity(fact)
+    value = fact.value
+    if cond.op == "==" and cond.value is None:
+        return entity == cond.fact or value == cond.fact
+    target = cond.value
+    if cond.op == "==":
+        return entity == target or _values_equal(value, target)
+    if cond.op == "!=":
+        if entity == cond.fact:
+            return not _values_equal(value, target)
+        return entity != target
+    if cond.op == "in" and isinstance(target, list):
+        return entity in target or value in target
+    return False
+
+
+def _direct_value_matches(cond: RuleCondition, fact: ClinicalFact) -> bool:
+    if cond.op == "==" and cond.value is None:
+        return True
+    if cond.op == "==" and _values_equal(fact.value, cond.value):
+        return True
+    if cond.op == "!=" and not _values_equal(fact.value, cond.value):
+        return True
+    if cond.op == "in" and isinstance(cond.value, list) and fact.value in cond.value:
+        return True
+    if cond.op in {">=", ">", "<=", "<"}:
+        try:
+            fact_value = float(fact.value)  # type: ignore[arg-type]
+            cond_value = float(cond.value) if cond.value is not None else 0.0
+        except (TypeError, ValueError):
+            return False
+        if cond.op == ">=" and fact_value >= cond_value:
+            return True
+        if cond.op == ">" and fact_value > cond_value:
+            return True
+        if cond.op == "<=" and fact_value <= cond_value:
+            return True
+        if cond.op == "<" and fact_value < cond_value:
+            return True
+    return False
+
+
+def _match_condition(cond: RuleCondition, facts: list[ClinicalFact]) -> ClinicalFact | None:
+    """Возвращает первый подходящий факт или None."""
+    for fact in facts:
+        if fact.duplicate_of:
+            continue
+        entity = _fact_entity(fact)
+        if cond.assertion_status is not None and fact.assertion_status != cond.assertion_status:
+            continue
+        if entity == cond.fact:
+            if _direct_value_matches(cond, fact):
+                return fact
+            continue
+        if cond.fact in _ROLE_FACTS and _role_matches(cond, fact):
+            return fact
+    return None
+
+
+def _match_when(rule: Rule, facts: list[ClinicalFact]) -> list[ClinicalFact]:
+    """Возвращает список matched facts или [] если не сработало."""
+    matched: list[ClinicalFact] = []
+    if rule.when.all:
+        for cond in rule.when.all:
+            found = _match_condition(cond, facts)
+            if not found:
+                return []
+            matched.append(found)
+    if rule.when.any:
+        any_matched = [found for cond in rule.when.any if (found := _match_condition(cond, facts))]
+        if not any_matched:
+            return []
+        matched.extend(any_matched)
+    return matched
+
+
+def _render_explanation(template: str, matched: list[ClinicalFact]) -> str:
+    if not matched:
+        return template
+    first = matched[0]
+    value = "" if first.value is None else str(first.value)
+    entity = first.entity or ""
+    return template.replace("{value}", value).replace("{entity}", entity)
+
+
+def _trace(matched: list[ClinicalFact]) -> dict:
+    return {
+        "matched_facts": [
+            {
+                "entity": fact.canonical_entity or fact.entity,
+                "value": fact.value,
+                "unit": fact.unit,
+                "assertion_status": fact.assertion_status,
+            }
+            for fact in matched
+        ]
+    }
+
+
+def _hit(rule: Rule, matched: list[ClinicalFact]) -> RuleHit:
+    return RuleHit(
+        rule_id=rule.id,
+        rule_version=rule.version,
+        severity=rule.severity,
+        explanation=_render_explanation(rule.explanation, matched),
+        supporting_facts=matched,
+        trace=_trace(matched),
+    )
+
+
+def evaluate(
+    ruleset: Ruleset, initial_facts: list[ClinicalFact]
+) -> tuple[list[RuleHit], list[ClinicalFact]]:
+    """Один проход: все derived (по priority), затем все action (по working facts).
+
+    Derived-правила тоже попадают в hits: врачу нужен след fever-derived, не только
+    fever_present. Hits в ответе отсортированы по priority.
+    """
+    working = list(initial_facts)
+    derived: list[ClinicalFact] = []
+    ranked_hits: list[tuple[int, RuleHit]] = []
+    rules_sorted = sorted(ruleset.rules, key=lambda rule: rule.priority)
+
+    for rule in [item for item in rules_sorted if item.emit is not None]:
+        matched = _match_when(rule, working)
+        if not matched or rule.emit is None:
+            continue
+        derived_fact = ClinicalFact(
+            entity=rule.emit.entity,
+            canonical_entity=rule.emit.entity,
+            value=rule.emit.value,
+            unit=rule.emit.unit,
+            assertion_status="present",
+            confidence=1.0,
+            evidence_quote=f"derived:{rule.id}",
+            source_span=None,
+            code=None,
+            code_system=None,
+        )
+        working.append(derived_fact)
+        derived.append(derived_fact)
+        ranked_hits.append((rule.priority, _hit(rule, matched)))
+
+    for rule in [item for item in rules_sorted if item.emit is None]:
+        matched = _match_when(rule, working)
+        if matched:
+            ranked_hits.append((rule.priority, _hit(rule, matched)))
+
+    ranked_hits.sort(key=lambda item: item[0])
+    return [hit for _, hit in ranked_hits], derived

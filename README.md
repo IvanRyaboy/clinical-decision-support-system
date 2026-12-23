@@ -125,9 +125,12 @@ curl.exe -i "$env:LLM_BASE_URL/models" -H "Authorization: Bearer $env:DEEPSEEK_A
 | `paracetamol` | парацетамол |
 | `ibuprofen` | ибупрофен |
 | `aspirin` | аспирин, ацетилсалициловая кислота |
-| `uri` | орви |
+| `antibiotic` | антибиотик, антибиотики, амоксициллин, азитромицин, цефтриаксон |
+| `uri` | орви, острая респираторная вирусная инфекция |
 | `pneumonia` | пневмония |
 | `hypertension` | гипертоническая болезнь, гипертония |
+| `liver_failure` | печеночная недостаточность, цирроз, liver failure |
+| `gi_bleeding` | жкт кровотечение, жк кровотечение, желудочно-кишечное кровотечение, язвенная болезнь, gi bleeding |
 
 **Новое непокрытое имя** проходит как есть (нормализованным), а в логах extraction появляется
 `"event": "unknown_entity"`: `docker compose logs extraction | grep unknown_entity`
@@ -271,6 +274,37 @@ $body = [Text.Encoding]::UTF8.GetBytes('{"query":"лихорадка 38.5","top_
 Invoke-RestMethod -Method Post http://127.0.0.1:8003/search -ContentType 'application/json' -Body $body
 ```
 
+## Экспертные правила (фаза 8)
+
+- Хранилище: `data/rules/rules_v1.json` (в git, монтируется в rules-сервис read-only).
+- Формат: JSON-объект с `ruleset_version` и массивом `rules`. Каждое правило имеет `id`, `version`, `severity`, `priority`, `when` (`all`/`any`), `emit` (если derived), `explanation`, `sources`.
+- Evaluator: собственный Python-evaluator, два шага — derived rules (в порядке priority) → action rules (по working_facts с derived). Один проход, без fixed point.
+- Derived facts: пример — `fever-derived` (`body_temperature` ≥ 38.0 → `fever_present`). Derived facts не попадают в `Recommendation.facts` (это выводы правил, не факты из текста); они видны через `rule_hits[].explanation` и в `state.derived_facts` (для generate).
+- Canonical entity: правила пишутся на `canonical_entity`. Условия `fact: "medication"` / `fact: "diagnosis"` сопоставляются с каноническими именами препаратов и диагнозов (`paracetamol`, `pneumonia`, …). Расширение canonical map — при добавлении нового правила, которому нужна новая сущность.
+- Версионирование: `ruleset_version` в Ruleset; `rule.version` в каждом hit; в аудит `recommendation_completed` пишется `rule_evaluation {ruleset_version, hit_count, hits: [{rule_id, rule_version, severity}]}`.
+- Как добавить правило: (1) добавить в `rules_v1.json`, (2) если нужна новая `canonical_entity` — добавить алиасы в `canonical.py`, (3) перезапуск `docker compose restart rules` (простой путь; bind mount обновит файл, сервис перечитает его при следующем `/health`/`/evaluate`/`/rules`, если изменился mtime), (4) добавить unit-тест в `test_rules_evaluator.py` и смоук-кейс в `verify.py`, (5) обновить README (таблица правил).
+
+| id | severity | condition summary | sources |
+|---|---|---|---|
+| `paracetamol-liver-critical` | critical | парацетамол + печёночная недостаточность | Синтетическая сводка CDSS: Парацетамол |
+| `ibuprofen-gi-critical` | critical | ибупрофен + ЖКТ-кровотечение | Синтетическая сводка CDSS: Ибупрофен |
+| `hypoxia-hospitalization` | critical | SpO2 < 93% | Синтетическая сводка CDSS: Одышка |
+| `fever-derived` | info | `body_temperature` ≥ 38.0 → `fever_present` | Синтетическая сводка CDSS: Лихорадка у взрослых |
+| `fever-prolonged-info` | info | `fever_present` | Синтетическая сводка CDSS: Лихорадка у взрослых |
+| `uri-no-antibiotics-warning` | warning | ОРВИ + антибиотик | Синтетическая сводка CDSS: ОРВИ |
+| `pneumonia-antibiotics-info` | info | диагноз пневмония | Синтетическая сводка CDSS: Пневмония |
+| `fever-cough-workup-info` | info | `fever_present` + кашель | Синтетическая сводка CDSS: Кашель; Пневмония |
+| `aspirin-reye-info` | info | аспирин | Синтетическая сводка CDSS: Аспирин |
+
+Проверка: `GET http://127.0.0.1:8002/health` (`ruleset_loaded`, `rules_count=9`), `GET http://127.0.0.1:8002/rules`. Если rules-сервис недоступен, `/recommend` отвечает 200 с пустыми `rule_hits`.
+
+### Ограничения фазы 8
+
+- hypertensive-crisis (АД ≥ 180/120) не реализовано: `value` для `blood_pressure` — строка `"120/80"`; нужен отдельный DSL-оператор (`bp_systolic_ge` / `bp_diastolic_ge`). Отложено на фазу 8.x.
+- Многошаговый forward chaining (> 1 прохода) не реализован. Для текущих 9 правил достаточно; при росте — durable_rules/Drools.
+- Правила опираются на `canonical_entity`, не на SNOMED/LOINC/RxNorm. Терминологический grounding — фаза 10.
+- Отдельного UI-экрана «Правила» нет: hits видны в RecommendPanel в ответе `/recommend` и в SSE `done.hits`.
+
 ## Authentication (phase 6b)
 
 `POST /recommend` и `GET /recommend/stream` (а также legacy `GET /recommend`) требуют JWT.
@@ -390,6 +424,7 @@ Docker Desktop на Windows пробрасывает порты только н�
 - `services/` — микросервисы (FastAPI), по одному на папку: gateway, extraction, rules, retrieval,
   terminology, ehr_connector, audit, policy, identity.
 - `client/` — десктоп-клиент на PySide6 (`pip install -e ".[client]"`).
-- `data/` — локальные данные; `data/guidelines/` — курируемый корпус для retrieval (в git).
+- `data/` — локальные данные; `data/guidelines/` — курируемый корпус для retrieval (в git);
+  `data/rules/` — JSON DSL экспертных правил (в git).
 - `scripts/` — вспомогательные скрипты.
 - `Dockerfile` — единый образ для всех сервисов; `docker-compose.yml` — запуск сервисов, postgres и qdrant.
