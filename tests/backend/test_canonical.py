@@ -42,6 +42,34 @@ def test_canonicalize_known_aliases(raw: str, expected: str) -> None:
     assert canonicalize(raw) == expected
 
 
+def test_rr_aliases() -> None:
+    for raw in (
+        "ЧДД",
+        "ЧД",
+        "частота дыхания",
+        "частота дыхательных движений",
+        "RR",
+        "respiratory rate",
+        "respiratory_rate",
+    ):
+        assert canonicalize(raw) == "respiratory_rate", raw
+    assert canonicalize("ЧСС") == "heart_rate"
+
+
+def test_confusion_aliases() -> None:
+    for raw in (
+        "спутанность",
+        "спутанность сознания",
+        "нарушение сознания",
+        "дезориентация",
+        "оглушение",
+        "сопор",
+        "confusion",
+        "altered mental status",
+    ):
+        assert canonicalize(raw) == "confusion", raw
+
+
 def test_fever_and_temperature_stay_distinct() -> None:
     assert canonicalize("лихорадка") != canonicalize("температура")
 

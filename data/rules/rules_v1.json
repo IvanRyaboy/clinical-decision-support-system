@@ -1,5 +1,5 @@
 {
-  "ruleset_version": "0.9.0",
+  "ruleset_version": "0.9.1",
   "created_at": "2025-01-01",
   "description": "Синтетический базовый набор правил CDSS для dev/тестов",
   "rules": [
@@ -158,21 +158,64 @@
       "sources": ["Синтетическая сводка CDSS: Аспирин"]
     },
     {
-      "id": "pneumonia-crb65-age",
+      "id": "crb65-confusion",
       "version": "1.0.0",
-      "severity": "warning",
-      "priority": 12,
+      "severity": "info",
+      "priority": 8,
       "when": {
         "all": [
-          {"fact": "pneumonia", "op": "==", "value": null, "assertion_status": "present"},
-          {"fact": "patient_age", "op": ">=", "value": 65, "assertion_status": "present"}
+          {"fact": "confusion", "op": "==", "value": null, "assertion_status": "present"}
         ]
       },
-      "explanation": "Пневмония + возраст ≥ 65 — компонент CRB-65 (≥ 1). Оценить показания к госпитализации по CRB-65 (полный score требует также оценку сознания и ЧДД).",
+      "emit": {"entity": "crb65_confusion", "value": true},
+      "explanation": "Компонент CRB-65: нарушение сознания (C).",
       "sources": ["Синтетическая сводка CDSS: Пневмония"]
     },
     {
-      "id": "pneumonia-crb65-hypotension",
+      "id": "crb65-rr-high",
+      "version": "1.0.0",
+      "severity": "info",
+      "priority": 8,
+      "when": {
+        "all": [
+          {"fact": "respiratory_rate", "op": ">=", "value": 30, "assertion_status": "present"}
+        ]
+      },
+      "emit": {"entity": "crb65_rr_high", "value": true},
+      "explanation": "Компонент CRB-65: ЧДД ≥ 30/мин (R).",
+      "sources": ["Синтетическая сводка CDSS: Пневмония"]
+    },
+    {
+      "id": "crb65-hypotension",
+      "version": "1.0.0",
+      "severity": "info",
+      "priority": 8,
+      "when": {
+        "any": [
+          {"fact": "blood_pressure", "op": "bp_systolic_lt", "value": 90, "assertion_status": "present"},
+          {"fact": "blood_pressure", "op": "bp_diastolic_le", "value": 60, "assertion_status": "present"}
+        ]
+      },
+      "emit": {"entity": "crb65_hypotension", "value": true},
+      "explanation": "Компонент CRB-65: гипотензия (САД < 90 или ДАД ≤ 60) (B).",
+      "sources": ["Синтетическая сводка CDSS: Пневмония"]
+    },
+    {
+      "id": "crb65-age-65",
+      "version": "1.0.0",
+      "severity": "info",
+      "priority": 8,
+      "when": {
+        "all": [
+          {"fact": "patient_age", "op": ">=", "value": 65, "assertion_status": "present"}
+        ]
+      },
+      "emit": {"entity": "crb65_age_65", "value": true},
+      "explanation": "Компонент CRB-65: возраст ≥ 65 лет (65).",
+      "sources": ["Синтетическая сводка CDSS: Пневмония"]
+    },
+    {
+      "id": "pneumonia-crb65-score-1",
       "version": "1.0.0",
       "severity": "warning",
       "priority": 12,
@@ -180,30 +223,40 @@
         "all": [
           {"fact": "pneumonia", "op": "==", "value": null, "assertion_status": "present"}
         ],
-        "any": [
-          {"fact": "blood_pressure", "op": "bp_systolic_lt", "value": 90, "assertion_status": "present"},
-          {"fact": "blood_pressure", "op": "bp_diastolic_le", "value": 60, "assertion_status": "present"}
-        ]
+        "count": {
+          "min": 1,
+          "max": 1,
+          "conditions": [
+            {"fact": "crb65_confusion", "op": "==", "value": true, "assertion_status": "present"},
+            {"fact": "crb65_rr_high", "op": "==", "value": true, "assertion_status": "present"},
+            {"fact": "crb65_hypotension", "op": "==", "value": true, "assertion_status": "present"},
+            {"fact": "crb65_age_65", "op": "==", "value": true, "assertion_status": "present"}
+          ]
+        }
       },
-      "explanation": "Пневмония + гипотензия (САД < 90 или ДАД ≤ 60) — компонент CRB-65 (≥ 1). Оценить показания к госпитализации.",
+      "explanation": "Пневмония, CRB-65 = 1. Оценить показания к госпитализации (амбулаторное лечение возможно при CRB-65 = 0).",
       "sources": ["Синтетическая сводка CDSS: Пневмония"]
     },
     {
-      "id": "pneumonia-crb65-high",
+      "id": "pneumonia-crb65-score-2-plus",
       "version": "1.0.0",
       "severity": "critical",
       "priority": 5,
       "when": {
         "all": [
-          {"fact": "pneumonia", "op": "==", "value": null, "assertion_status": "present"},
-          {"fact": "patient_age", "op": ">=", "value": 65, "assertion_status": "present"}
+          {"fact": "pneumonia", "op": "==", "value": null, "assertion_status": "present"}
         ],
-        "any": [
-          {"fact": "blood_pressure", "op": "bp_systolic_lt", "value": 90, "assertion_status": "present"},
-          {"fact": "blood_pressure", "op": "bp_diastolic_le", "value": 60, "assertion_status": "present"}
-        ]
+        "count": {
+          "min": 2,
+          "conditions": [
+            {"fact": "crb65_confusion", "op": "==", "value": true, "assertion_status": "present"},
+            {"fact": "crb65_rr_high", "op": "==", "value": true, "assertion_status": "present"},
+            {"fact": "crb65_hypotension", "op": "==", "value": true, "assertion_status": "present"},
+            {"fact": "crb65_age_65", "op": "==", "value": true, "assertion_status": "present"}
+          ]
+        }
       },
-      "explanation": "Пневмония + возраст ≥ 65 + гипотензия (САД < 90 или ДАД ≤ 60) — CRB-65 ≥ 2. Показана госпитализация.",
+      "explanation": "Пневмония, CRB-65 ≥ 2. Показана госпитализация.",
       "sources": ["Синтетическая сводка CDSS: Пневмония"]
     }
   ]

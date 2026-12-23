@@ -97,3 +97,52 @@ async def test_extraction_cases_real_llm(case: dict[str, Any]):
         f for f in facts if f.canonical_entity == "body_temperature" and f.duplicate_of is None
     ]
     assert len(temperatures) <= 1, found
+
+
+_needs_llm = pytest.mark.skipif(
+    not settings.deepseek_api_key or "replace-me" in settings.deepseek_api_key,
+    reason="DEEPSEEK_API_KEY не задан",
+)
+
+
+async def _real_facts(text: str) -> dict[str, list]:
+    facts, _ = await extract_facts(text)
+    facts = apply_canonicalization(facts)
+    print(f"{text!r} -> {[(f.canonical_entity, f.value, f.unit, f.assertion_status) for f in facts]}")
+    by_name: dict[str, list] = {}
+    for fact in facts:
+        by_name.setdefault(fact.canonical_entity, []).append(fact)
+    return by_name
+
+
+@pytest.mark.integration_llm
+@_needs_llm
+async def test_real_llm_respiratory_rate():
+    facts = await _real_facts("ЧДД 32, температура 38.5")
+    assert "respiratory_rate" in facts, facts
+    rr = facts["respiratory_rate"][0]
+    assert float(rr.value) == pytest.approx(32, abs=1)
+    assert rr.unit == "breaths/min"
+    assert rr.assertion_status == "present"
+
+
+@pytest.mark.integration_llm
+@_needs_llm
+async def test_real_llm_confusion_present():
+    facts = await _real_facts("спутанность сознания, лихорадка")
+    assert [f.assertion_status for f in facts.get("confusion", [])] == ["present"], facts
+
+
+@pytest.mark.integration_llm
+@_needs_llm
+async def test_real_llm_clear_consciousness_is_not_confusion():
+    facts = await _real_facts("в сознании, ориентирован, жалоб нет")
+    assert all(f.assertion_status != "present" for f in facts.get("confusion", [])), facts
+
+
+@pytest.mark.integration_llm
+@_needs_llm
+async def test_real_llm_dyspnea_is_not_respiratory_rate():
+    facts = await _real_facts("одышка")
+    assert "dyspnea" in facts, facts
+    assert "respiratory_rate" not in facts, facts

@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, ValidationError, model_validator
 
 
 class RuleCondition(BaseModel):
@@ -35,9 +35,24 @@ class RuleCondition(BaseModel):
     # value=None при op="==" → проверять только существование факта с этим entity и assertion_status
 
 
+class RuleCount(BaseModel):
+    """Сколько условий из списка должно выполниться: min ≤ n ≤ max."""
+
+    min: int = Field(ge=0)
+    max: int | None = None  # None — без верхней границы
+    conditions: list[RuleCondition]
+
+    @model_validator(mode="after")
+    def _max_not_below_min(self) -> RuleCount:
+        if self.max is not None and self.max < self.min:
+            raise ValueError(f"count.max ({self.max}) меньше count.min ({self.min})")
+        return self
+
+
 class RuleWhen(BaseModel):
     all: list[RuleCondition] = Field(default_factory=list)
     any: list[RuleCondition] = Field(default_factory=list)
+    count: RuleCount | None = None
 
 
 class RuleEmit(BaseModel):

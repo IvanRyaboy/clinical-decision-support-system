@@ -303,14 +303,8 @@ def test_urgency_single_bp_supporting_facts_deduped() -> None:
 
 
 def test_ruleset_version_updated() -> None:
-    assert RULESET.ruleset_version == "0.9.0"
-    assert len(RULESET.rules) == 14
-
-
-def _crb65(age: int | None, *bp: str) -> list:
-    facts = [_fact("pneumonia")] + [_fact("blood_pressure", value=value) for value in bp]
-    hits, _ = evaluate(RULESET, facts, patient_age=age)
-    return hits
+    assert RULESET.ruleset_version == "0.9.1"
+    assert len(RULESET.rules) == 17
 
 
 def test_patient_age_pseudo_fact() -> None:
@@ -344,40 +338,154 @@ def test_patient_age_pseudo_fact() -> None:
 
 def test_patient_age_without_pneumonia() -> None:
     hits, _ = evaluate(RULESET, [], patient_age=75)
-    assert hits == []
+    assert _ids(hits) == ["crb65-age-65"]
+    assert hits[0].severity == "info"
 
 
-def test_crb65_age() -> None:
-    hits = _crb65(75)
-    assert _ids(hits) == ["pneumonia-crb65-age", "pneumonia-antibiotics-info"]
-    assert hits[0].severity == "warning"
+def _count_ids(minimum: int, maximum: int | None, *present: str) -> list[str]:
+    ruleset = Ruleset.model_validate(
+        {
+            "ruleset_version": "test",
+            "rules": [
+                {
+                    "id": "count-rule",
+                    "severity": "info",
+                    "when": {
+                        "count": {
+                            "min": minimum,
+                            "max": maximum,
+                            "conditions": [{"fact": "a"}, {"fact": "b"}, {"fact": "c"}],
+                        }
+                    },
+                    "explanation": "x",
+                }
+            ],
+        }
+    )
+    hits, _ = evaluate(ruleset, [_fact(name) for name in present])
+    return _ids(hits)
+
+
+def test_count_ge_1_passes() -> None:
+    assert _count_ids(1, None, "b") == ["count-rule"]
+
+
+def test_count_ge_1_fails() -> None:
+    assert _count_ids(1, None, "d") == []
+
+
+def test_count_range_1_to_1() -> None:
+    assert _count_ids(1, 1, "a") == ["count-rule"]
+    assert _count_ids(1, 1, "a", "b") == []
+
+
+def test_count_ge_2() -> None:
+    assert _count_ids(2, None, "a") == []
+    assert _count_ids(2, None, "a", "b") == ["count-rule"]
+    assert _count_ids(2, None, "a", "b", "c") == ["count-rule"]
+
+
+def test_count_counts_conditions_not_facts() -> None:
+    assert _count_ids(2, None, "a", "a") == []
+
+
+SCORE_1 = "pneumonia-crb65-score-1"
+SCORE_2 = "pneumonia-crb65-score-2-plus"
+
+
+def _crb65_eval(
+    age: int | None,
+    *bp: str,
+    rr: int | str | None = None,
+    confusion: str | None = None,
+    pneumonia: bool = True,
+):
+    facts = [_fact("pneumonia")] if pneumonia else []
+    facts += [_fact("blood_pressure", value=value) for value in bp]
+    if rr is not None:
+        facts.append(_fact("respiratory_rate", value=rr))
+    if confusion is not None:
+        facts.append(_fact("confusion", assertion_status=confusion))
+    return evaluate(RULESET, facts, patient_age=age)
+
+
+def _scores(hits) -> list[str]:
+    return [rule_id for rule_id in _ids(hits) if rule_id.startswith("pneumonia-crb65-")]
+
+
+def test_crb65_all_zero_components() -> None:
+    hits, derived = _crb65_eval(45)
+    assert _ids(hits) == ["pneumonia-antibiotics-info"]
+    assert derived == []
+
+
+def test_crb65_score_1_age() -> None:
+    hits, derived = _crb65_eval(75)
+    assert [fact.canonical_entity for fact in derived] == ["crb65_age_65"]
+    assert _ids(hits) == ["crb65-age-65", SCORE_1, "pneumonia-antibiotics-info"]
+    assert hits[1].severity == "warning"
     assert "ehr:patient_age" in [fact.evidence_quote for fact in hits[0].supporting_facts]
+    assert "derived:crb65-age-65" in [fact.evidence_quote for fact in hits[1].supporting_facts]
 
 
-def test_crb65_age_under_65() -> None:
-    assert _ids(_crb65(64)) == ["pneumonia-antibiotics-info"]
+@pytest.mark.parametrize(("age", "scored"), [(64, False), (65, True)])
+def test_crb65_age_boundary(age: int, scored: bool) -> None:
+    hits, _ = _crb65_eval(age)
+    assert (SCORE_1 in _ids(hits)) is scored
 
 
-def test_crb65_age_boundary() -> None:
-    assert "pneumonia-crb65-age" in _ids(_crb65(65))
+@pytest.mark.parametrize(("rr", "scored"), [(29, False), (30, True), (32, True), ("32", True)])
+def test_crb65_score_1_rr(rr: int | str, scored: bool) -> None:
+    hits, _ = _crb65_eval(45, rr=rr)
+    assert _scores(hits) == ([SCORE_1] if scored else [])
 
 
-def test_crb65_hypotension() -> None:
-    assert _ids(_crb65(45, "85/50")) == [
-        "pneumonia-crb65-hypotension",
-        "pneumonia-antibiotics-info",
-    ]
+@pytest.mark.parametrize(("status", "scored"), [("present", True), ("absent", False)])
+def test_crb65_score_1_confusion(status: str, scored: bool) -> None:
+    hits, _ = _crb65_eval(45, confusion=status)
+    assert _scores(hits) == ([SCORE_1] if scored else [])
 
 
-def test_crb65_high() -> None:
-    hits = _crb65(75, "85/50")
+def test_crb65_score_1_hypotension() -> None:
+    hits, _ = _crb65_eval(45, "85/50")
+    assert _scores(hits) == [SCORE_1]
+
+
+def test_crb65_two_bp_readings_are_one_component() -> None:
+    hits, _ = _crb65_eval(45, "85/50", "80/55")
+    assert _scores(hits) == [SCORE_1]
+
+
+def test_crb65_score_2_age_hypotension() -> None:
+    hits, _ = _crb65_eval(75, "85/50")
+    assert _ids(hits)[0] == SCORE_2
+    assert hits[0].severity == "critical"
+    assert _scores(hits) == [SCORE_2]
+
+
+def test_crb65_score_2_rr_confusion() -> None:
+    hits, _ = _crb65_eval(45, rr=35, confusion="present")
+    assert _scores(hits) == [SCORE_2]
+
+
+def test_crb65_score_4_components() -> None:
+    hits, _ = _crb65_eval(75, "85/50", rr=35, confusion="present")
     assert _ids(hits) == [
-        "pneumonia-crb65-high",
-        "pneumonia-crb65-age",
-        "pneumonia-crb65-hypotension",
+        SCORE_2,
+        "crb65-confusion",
+        "crb65-rr-high",
+        "crb65-hypotension",
+        "crb65-age-65",
         "pneumonia-antibiotics-info",
     ]
     assert hits[0].severity == "critical"
+    assert hits[-1].severity == "info"
+
+
+def test_crb65_diastolic_boundary() -> None:
+    hits, derived = _crb65_eval(75, "100/60")
+    assert "crb65_hypotension" in [fact.canonical_entity for fact in derived]
+    assert _scores(hits) == [SCORE_2]
 
 
 @pytest.mark.parametrize(
@@ -391,13 +499,32 @@ def test_crb65_high() -> None:
     ],
 )
 def test_crb65_blood_pressure_boundaries(bp: str, hypotension: bool) -> None:
-    ids = _ids(_crb65(75, bp))
-    assert ("pneumonia-crb65-hypotension" in ids) is hypotension
-    assert ("pneumonia-crb65-high" in ids) is hypotension
+    hits, _ = _crb65_eval(75, bp)
+    assert ("crb65-hypotension" in _ids(hits)) is hypotension
+    assert _scores(hits) == [SCORE_2 if hypotension else SCORE_1]
+
+
+def test_crb65_no_pneumonia_no_score() -> None:
+    hits, derived = _crb65_eval(75, "85/50", rr=35, pneumonia=False)
+    assert {fact.canonical_entity for fact in derived} == {
+        "crb65_age_65",
+        "crb65_hypotension",
+        "crb65_rr_high",
+    }
+    assert _scores(hits) == []
+
+
+def test_crb65_derived_facts_in_result() -> None:
+    _, derived = _crb65_eval(75, "85/50")
+    assert {fact.canonical_entity for fact in derived} == {"crb65_age_65", "crb65_hypotension"}
+    _, derived = _crb65_eval(45, "120/80")
+    assert derived == []
 
 
 def test_patient_age_none_graceful() -> None:
-    assert _ids(_crb65(None)) == ["pneumonia-antibiotics-info"]
+    hits, derived = _crb65_eval(None)
+    assert _ids(hits) == ["pneumonia-antibiotics-info"]
+    assert derived == []
 
 
 def test_patient_age_not_in_derived_facts() -> None:
@@ -407,7 +534,7 @@ def test_patient_age_not_in_derived_facts() -> None:
         patient_age=75,
         patient_sex="male",
     )
-    assert [fact.canonical_entity for fact in derived] == ["fever_present"]
+    assert [fact.canonical_entity for fact in derived] == ["crb65_age_65", "fever_present"]
 
 
 def test_priority_order() -> None:

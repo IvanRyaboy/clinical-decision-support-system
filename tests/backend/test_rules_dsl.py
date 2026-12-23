@@ -47,6 +47,39 @@ def test_unknown_bp_op_is_validation_error() -> None:
         RuleCondition.model_validate({"fact": "blood_pressure", "op": "bp_le", "value": "90/60"})
 
 
+def _count_rule(count: dict, **when: list) -> dict:
+    return {
+        "id": "count-rule",
+        "severity": "info",
+        "when": {**when, "count": {"conditions": [{"fact": "cough"}, {"fact": "fever"}], **count}},
+        "explanation": "x",
+    }
+
+
+def test_count_field_valid() -> None:
+    rule = Rule.model_validate(_count_rule({"min": 1, "max": 1}))
+    assert rule.when.count is not None
+    assert (rule.when.count.min, rule.when.count.max) == (1, 1)
+    assert len(rule.when.count.conditions) == 2
+
+
+@pytest.mark.parametrize("count", [{"min": 2, "max": 1}, {"min": -1}])
+def test_count_max_lt_min_invalid(count: dict) -> None:
+    with pytest.raises(ValidationError):
+        Rule.model_validate(_count_rule(count))
+
+
+def test_count_without_max() -> None:
+    rule = Rule.model_validate(_count_rule({"min": 2}))
+    assert rule.when.count is not None and rule.when.count.max is None
+
+
+def test_count_combined_with_all() -> None:
+    rule = Rule.model_validate(_count_rule({"min": 1}, all=[{"fact": "pneumonia"}]))
+    assert [condition.fact for condition in rule.when.all] == ["pneumonia"]
+    assert rule.when.count is not None
+
+
 def test_duplicate_rule_ids_raise_runtime_error(tmp_path: Path) -> None:
     payload = {
         "ruleset_version": "0.0.1",
@@ -73,9 +106,9 @@ def test_duplicate_rule_ids_raise_runtime_error(tmp_path: Path) -> None:
 
 def test_load_real_ruleset() -> None:
     ruleset = load_ruleset(str(RULESET_PATH))
-    assert ruleset.ruleset_version == "0.9.0"
-    assert len(ruleset.rules) == 14
-    assert len({rule.id for rule in ruleset.rules}) == 14
+    assert ruleset.ruleset_version == "0.9.1"
+    assert len(ruleset.rules) == 17
+    assert len({rule.id for rule in ruleset.rules}) == 17
     priorities = {rule.id: rule.priority for rule in ruleset.rules}
     assert priorities["hypertensive-crisis"] == 0
     assert priorities["hypertensive-urgency"] == 15

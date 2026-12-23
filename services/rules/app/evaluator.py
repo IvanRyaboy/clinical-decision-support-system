@@ -147,6 +147,16 @@ def _match_when(rule: Rule, facts: list[ClinicalFact]) -> list[ClinicalFact]:
         if not any_matched:
             return []
         matched.extend(any_matched)
+    if rule.when.count is not None:
+        count = rule.when.count
+        count_matched = [
+            found for cond in count.conditions if (found := _match_condition(cond, facts))
+        ]
+        # Считаются выполненные условия, а не подходящие факты: два измерения АД — один балл.
+        total = len(count_matched)
+        if total < count.min or (count.max is not None and total > count.max):
+            return []
+        matched.extend(count_matched)
     # Один факт проходит несколько условий: в hit он нужен один раз. Порядок первых
     # вхождений сохраняется — от него зависит matched[0] в _render_explanation.
     seen = set()

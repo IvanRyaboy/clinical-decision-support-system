@@ -113,11 +113,12 @@ curl.exe -i "$env:LLM_BASE_URL/models" -H "Authorization: Bearer $env:DEEPSEEK_A
 | `chest_pain` | боль в груди |
 | `nausea` | тошнота |
 | `vomiting` | рвота |
+| `confusion` | спутанность, спутанность сознания, нарушение сознания, дезориентация, оглушение, сопор, confusion, altered mental status |
 | `blood_pressure` | ад, артериальное давление, давление |
 | `heart_rate` | чсс, пульс, частота сердечных сокращений |
 | `body_temperature` | температура, температура тела |
 | `oxygen_saturation` | spo2, сатурация |
-| `respiratory_rate` | чдд |
+| `respiratory_rate` | чдд, чд, частота дыхания, частота дыхательных движений, rr, respiratory rate |
 | `hemoglobin` | гемоглобин, hgb |
 | `creatinine` | креатинин |
 | `esr` | соэ |
@@ -281,7 +282,7 @@ Invoke-RestMethod -Method Post http://127.0.0.1:8003/search -ContentType 'applic
 ## Экспертные правила (фаза 8)
 
 - Хранилище: `data/rules/rules_v1.json` (в git, монтируется в rules-сервис read-only).
-- Формат: JSON-объект с `ruleset_version` и массивом `rules`. Каждое правило имеет `id`, `version`, `severity`, `priority`, `when` (`all`/`any`), `emit` (если derived), `explanation`, `sources`.
+- Формат: JSON-объект с `ruleset_version` и массивом `rules`. Каждое правило имеет `id`, `version`, `severity`, `priority`, `when` (`all`/`any`/`count`), `emit` (если derived), `explanation`, `sources`.
 - Evaluator: собственный Python-evaluator, два шага — derived rules (в порядке priority) → action rules (по working_facts с derived). Один проход, без fixed point.
 - Derived facts: пример — `fever-derived` (`body_temperature` ≥ 38.0 → `fever_present`). Derived facts не попадают в `Recommendation.facts` (это выводы правил, не факты из текста); они видны через `rule_hits[].explanation` и в `state.derived_facts` (для generate).
 - Canonical entity: правила пишутся на `canonical_entity`. Условия `fact: "medication"` / `fact: "diagnosis"` сопоставляются с каноническими именами препаратов и диагнозов (`paracetamol`, `pneumonia`, …). Расширение canonical map — при добавлении нового правила, которому нужна новая сущность.
@@ -301,13 +302,54 @@ Invoke-RestMethod -Method Post http://127.0.0.1:8003/search -ContentType 'applic
 | `aspirin-reye-info` | info | аспирин | Синтетическая сводка CDSS: Аспирин |
 | `hypertensive-crisis` | critical | SBP ≥ 180 OR DBP ≥ 120, priority 0 | Синтетическая сводка CDSS: Гипертонический криз |
 | `hypertensive-urgency` | warning | (SBP ≥ 160 OR DBP ≥ 100) AND (SBP < 180 AND DBP < 120), priority 15 | Синтетическая сводка CDSS: Гипертония |
-| `pneumonia-crb65-age` | warning | пневмония + `patient_age` ≥ 65, priority 12 | Синтетическая сводка CDSS: Пневмония |
-| `pneumonia-crb65-hypotension` | warning | пневмония + (SBP < 90 OR DBP ≤ 60), priority 12 | Синтетическая сводка CDSS: Пневмония |
-| `pneumonia-crb65-high` | critical | пневмония + `patient_age` ≥ 65 + (SBP < 90 OR DBP ≤ 60), priority 5 | Синтетическая сводка CDSS: Пневмония |
+| `crb65-confusion` | info | derived: `confusion` → `crb65_confusion`, priority 8 | Синтетическая сводка CDSS: Пневмония |
+| `crb65-rr-high` | info | derived: `respiratory_rate` ≥ 30 → `crb65_rr_high`, priority 8 | Синтетическая сводка CDSS: Пневмония |
+| `crb65-hypotension` | info | derived: SBP < 90 OR DBP ≤ 60 → `crb65_hypotension`, priority 8 | Синтетическая сводка CDSS: Пневмония |
+| `crb65-age-65` | info | derived: `patient_age` ≥ 65 → `crb65_age_65`, priority 8 | Синтетическая сводка CDSS: Пневмония |
+| `pneumonia-crb65-score-1` | warning | пневмония + ровно 1 компонент CRB-65, priority 12 | Синтетическая сводка CDSS: Пневмония |
+| `pneumonia-crb65-score-2-plus` | critical | пневмония + 2 и более компонентов CRB-65, priority 5 | Синтетическая сводка CDSS: Пневмония |
 
-Всего 14 правил, `ruleset_version` 0.9.0.
+Всего 17 правил, `ruleset_version` 0.9.1.
 
-Проверка: `GET http://127.0.0.1:8002/health` (`ruleset_loaded`, `rules_count=14`), `GET http://127.0.0.1:8002/rules`. Если rules-сервис недоступен, `/recommend` отвечает 200 с пустыми `rule_hits`.
+Проверка: `GET http://127.0.0.1:8002/health` (`ruleset_loaded`, `rules_count=17`), `GET http://127.0.0.1:8002/rules`. Если rules-сервис недоступен, `/recommend` отвечает 200 с пустыми `rule_hits`.
+
+### DSL count
+
+```json
+"when": {
+  "all": [{"fact": "pneumonia", "assertion_status": "present"}],
+  "count": {"min": 1, "max": 1, "conditions": [
+    {"fact": "crb65_confusion", "value": true, "assertion_status": "present"},
+    {"fact": "crb65_rr_high", "value": true, "assertion_status": "present"}
+  ]}
+}
+```
+
+- `count` — `{min: int, max: int | None, conditions: [RuleCondition]}`. Правило срабатывает, если число
+  условий, совпавших хотя бы с одним фактом, лежит в `[min, max]`. `max=None` — без верхней границы.
+  `min < 0` или `max < min` — ошибка валидации ruleset.
+- `count` комбинируется с `all` (базовые условия, например «пневмония present») и `any` (хотя бы
+  одно из дополнительных).
+- Одно условие — один компонент: если два измерения АД удовлетворяют одному условию, это 1.
+- `min: 0` имеет смысл только вместе с `all` или `any`: правило без единого совпавшего факта не
+  срабатывает.
+
+### CRB-65 полный
+
+| компонент | факт | порог |
+|---|---|---|
+| C | `confusion` | present |
+| R | `respiratory_rate` | ≥ 30/мин |
+| B | `blood_pressure` | SBP < 90 OR DBP ≤ 60 |
+| 65 | `patient_age` (из EHR) | ≥ 65 лет |
+
+- 1 компонент — `pneumonia-crb65-score-1` (warning); 2 и более — `pneumonia-crb65-score-2-plus`
+  (critical); при 0 оба правила молчат (возможно амбулаторное лечение).
+- Derived facts `crb65_*` есть только в working facts, в `Recommendation.facts` они не попадают;
+  видны через `rule_hits[].supporting_facts`.
+- Компонентные правила не требуют пневмонии: info-hit `crb65-age-65` появляется у любого пациента
+  65+, `crb65-hypotension` — при любом низком АД. Их `explanation` могут попасть в retrieval-запрос.
+- CURB-65 (U — urea) не реализован: мочевина не извлекается; отдельная фаза 10.x.
 
 ### BP-операторы
 
@@ -329,8 +371,8 @@ Invoke-RestMethod -Method Post http://127.0.0.1:8003/search -ContentType 'applic
 - Multi-BP: условия сопоставляются с фактами независимо. При двух измерениях АД в одном тексте возможно двойное срабатывание `hypertensive-crisis` + `hypertensive-urgency`: пороги warning набираются из разных измерений, а криз по одному измерению не подавляет warning по другому. Нужен same-fact grouping в evaluator — фаза 9.x.
 - `_render_explanation` берёт `{value}` и `{entity}` из `matched[0]` — первого факта, найденного по `all`. Для правил, где триггеры в `any`, а в `all` только ограничители (guards), в текст может попасть значение guard вместо триггера (`hypertensive-urgency` на «АД 120/80, повторно АД 170/95» показывал 120/80). С ruleset 0.8.4 `{value}` из `hypertensive-urgency` убран. Для других правил такого вида решение отложено до фазы 9.x (same-fact grouping или rule-level `render_value_from`). У `hypertensive-crisis` (только `any`) `{value}` — значение факта по первому сработавшему условию.
 - `supporting_facts` и `trace.matched_facts` дедуплицируются по `(entity, canonical_entity, value, unit, assertion_status, evidence_quote)`: факт, прошедший несколько условий, указывается один раз.
-- Многошаговый forward chaining (> 1 прохода) не реализован. Для текущих 14 правил достаточно; при росте — durable_rules/Drools.
-- Шкала CRB-65 реализована частично (возраст и АД, см. «Patient context»); ЧДД и сознание — фаза 10.
+- Многошаговый forward chaining (> 1 прохода) не реализован. Для текущих 17 правил достаточно; при росте — durable_rules/Drools.
+- Шкала CRB-65 в фазе 8 отсутствовала; полная версия добавлена в фазе 10b (см. «CRB-65 полный»).
 - Правила опираются на `canonical_entity`, не на SNOMED/LOINC/RxNorm. Терминологический grounding — фаза 10.
 - Отдельного UI-экрана «Правила» нет: hits видны в RecommendPanel в ответе `/recommend` и в SSE `done.hits`.
 
@@ -365,9 +407,7 @@ Invoke-RestMethod -Method Post http://127.0.0.1:8003/search -ContentType 'applic
 - Evaluator добавляет pseudo-facts `patient_age`, `patient_sex` в working facts. Это не derived
   facts, и в `Recommendation.facts` их нет. В `supporting_facts` сработавшего правила они видны с
   `evidence_quote="ehr:patient_age"`.
-- CRB-65 partial: `pneumonia-crb65-age` (возраст ≥ 65, warning), `pneumonia-crb65-hypotension`
-  (SBP < 90 или DBP ≤ 60, warning), `pneumonia-crb65-high` (оба компонента, critical).
-  На «пневмония + возраст + гипотензия» срабатывают все три и `pneumonia-antibiotics-info`.
+- CRB-65: компонент «65» берётся из `patient_age` (см. «CRB-65 полный»).
 - Age-aware retrieval: при `patient_age < 18` отсекаются источники со словом `взросл`, иначе —
   `дет`/`ребён`/`ребен`. Исключение идёт до расчёта порога, поэтому он считается только по
   подходящим по возрасту и нейтральным источникам, а запас `top_k * 5` позволяет им подняться
@@ -375,7 +415,7 @@ Invoke-RestMethod -Method Post http://127.0.0.1:8003/search -ContentType 'applic
 
 ### Ограничения фазы 9
 
-- CRB-65 частичный: нет confusion и частоты дыхания. CURB-65 (с urea) не реализуется.
+- CRB-65 в фазе 9 был частичным (возраст и АД); закрыто в фазе 10b.
 - Возраст берётся только из EHR. Возраст из текста («мальчик 5 лет») не извлекается, поэтому при
   взрослом или неизвестном `patient_id` пациент считается взрослым. Ограничение 7.x закрыто лишь
   для пациентов, заведённых в реестре.
@@ -392,6 +432,17 @@ Invoke-RestMethod -Method Post http://127.0.0.1:8003/search -ContentType 'applic
 - Гипертонический криз (≥ 180 / ≥ 120) от возраста не зависит. Детские нормы АД не учитываются.
 - Multi-BP из фазы 8 не закрыто: компоненты CRB-65 тоже сопоставляются с любым из измерений.
 - Legacy `GET /recommend` не загружает пациента — возрастные правила там не срабатывают.
+
+### Ограничения фазы 10b
+
+- Только CRB-65; CURB-65 (urea) не учитывается.
+- **CRB-65 — шкала для взрослых, но правила не ограничены по возрасту.** У ребёнка нормальные
+  ЧДД ≥ 30 или ДАД ≤ 60 засчитываются как компоненты и могут дать warning или critical. Нужно
+  ограничение по популяции (фаза 10c).
+- `respiratory_rate` извлекается только при явном числе в тексте; «одышка» — это `dyspnea`.
+- `confusion` — бинарный факт; степень нарушения сознания (шкала Глазго) не извлекается.
+- Неизмеренный показатель не отличается от нормального: балл 0 или 1 при отсутствии ЧДД, АД или
+  сведений о сознании — это нижняя оценка. То же при недоступном `ehr_connector` (нет возраста).
 
 ## Authentication (phase 6b)
 
@@ -525,6 +576,8 @@ Docker Desktop на Windows пробрасывает порты только н�
   детского источника); overfetch `top_k * 5`; таймаут `ehr_connector` 2 с.
 - v0.7.2 — fix: `node_load_patient` параллельно с `node_extract`; degraded median `/recommend`
   при недоступном EHR ~5 с вместо 7 с.
+- v0.8 — фаза 10b: полный CRB-65 (извлечение ЧДД и спутанности, DSL `count`, 4 derived и 2 score
+  правила вместо 3 частичных); 17 правил, ruleset 0.9.1.
 
 ## Структура проекта
 

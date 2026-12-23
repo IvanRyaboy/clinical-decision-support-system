@@ -3,8 +3,8 @@
 Шаги: health, auth, login, gateway /recommend, SSE-стрим, audit (цепочка хэшей),
 audit actor_id, identity (JWT), extraction (stub / llm), SSE streaming generate,
 retrieval (hybrid search), recommend с источниками (нужен выполненный ingest),
-rules DSL (derived facts, BP-операторы, 14 правил), patient context (FHIR Patient,
-CRB-65 partial, age-aware retrieval).
+rules DSL (derived facts, BP-операторы, count, 17 правил), patient context (FHIR Patient,
+CRB-65, age-aware retrieval).
 Выход с кодом 1 при первой ошибке.
 
 Запускать из .venv проекта, не из системного Python:
@@ -439,12 +439,12 @@ def check_rules_cases(token: str | None) -> None:
         assert health_body.get("status") == "ok", health_body
         checks = health_body.get("checks") or {}
         assert checks.get("ruleset_loaded") is True, checks
-        assert checks.get("rules_count") == 14, checks
+        assert checks.get("rules_count") == 17, checks
         listed = client.get("http://127.0.0.1:8002/rules")
         assert listed.status_code == 200, f"GET /rules -> {listed.status_code}: {listed.text[:200]}"
-        assert listed.json().get("ruleset_version") == "0.9.0", listed.json()
+        assert listed.json().get("ruleset_version") == "0.9.1", listed.json()
         rules = listed.json().get("rules") or []
-        assert len(rules) == 14, f"GET /rules: ожидалось 14 правил, получено {len(rules)}"
+        assert len(rules) == 17, f"GET /rules: ожидалось 17 правил, получено {len(rules)}"
 
         for text, expected_ids, expect_critical in cases:
             r = client.post(
@@ -481,7 +481,7 @@ def check_rules_cases(token: str | None) -> None:
 
 
 def check_patient_context(token: str | None) -> None:
-    print("=== 14. Patient context (FHIR, CRB-65 partial, age-aware retrieval) ===")
+    print("=== 14. Patient context (FHIR, CRB-65, age-aware retrieval) ===")
     child = "00000000-0000-0000-0000-000000000002"
     elderly = "00000000-0000-0000-0000-000000000003"
 
@@ -510,24 +510,42 @@ def check_patient_context(token: str | None) -> None:
             return r.json()
 
         antibiotics = "pneumonia-antibiotics-info"
-        age = "pneumonia-crb65-age"
-        hypotension = "pneumonia-crb65-hypotension"
-        high = "pneumonia-crb65-high"
+        score_1 = "pneumonia-crb65-score-1"
+        score_2 = "pneumonia-crb65-score-2-plus"
+        confusion = "crb65-confusion"
+        rr = "crb65-rr-high"
+        hypotension = "crb65-hypotension"
+        age = "crb65-age-65"
         crb65_cases = [
-            (elderly, "диагноз пневмония", {antibiotics, age}),
+            (elderly, "диагноз пневмония", {antibiotics, age, score_1}),
             (PATIENT_ID, "диагноз пневмония", {antibiotics}),
-            (PATIENT_ID, "диагноз пневмония, АД 85/50", {antibiotics, hypotension}),
-            (elderly, "диагноз пневмония, АД 85/50", {antibiotics, age, hypotension, high}),
+            (PATIENT_ID, "диагноз пневмония, АД 85/50", {antibiotics, hypotension, score_1}),
+            (elderly, "диагноз пневмония, АД 85/50", {antibiotics, age, hypotension, score_2}),
+            (
+                elderly,
+                "диагноз пневмония, АД 85/50, ЧДД 35, спутанность сознания",
+                {antibiotics, confusion, rr, hypotension, age, score_2},
+            ),
+            (PATIENT_ID, "диагноз пневмония, ЧДД 32", {antibiotics, rr, score_1}),
         ]
         for pid, text, expected in crb65_cases:
             body = recommend(pid, text)
             hits = body.get("rule_hits") or []
-            got = {hit["rule_id"] for hit in hits if hit["rule_id"].startswith("pneumonia-")}
+            got = {
+                hit["rule_id"]
+                for hit in hits
+                if hit["rule_id"].startswith(("pneumonia-", "crb65-"))
+            }
             assert got == expected, f"{pid} '{text}': ожидались {expected}, получены {got}"
-            if high in expected:
-                assert hits[0]["rule_id"] == high, f"critical не первый: {hits}"
+            if score_2 in expected:
+                assert score_1 not in got, f"score-1 при 2+ компонентах: {got}"
+                assert hits[0]["rule_id"] == score_2, f"critical не первый: {hits}"
+                assert hits[0]["severity"] == "critical", hits[0]
+            if score_1 in expected:
+                severity = next(h["severity"] for h in hits if h["rule_id"] == score_1)
+                assert severity == "warning", f"score-1 severity={severity}"
             assert isinstance(body.get("patient_age"), int), body.get("patient_age")
-        ok(f"CRB-65 partial: {len(crb65_cases)} cases")
+        ok(f"CRB-65 full: {len(crb65_cases)} cases")
 
         for pid, is_child in [(child, True), (PATIENT_ID, False)]:
             body = recommend(pid, "кашель 5 дней у ребёнка 5 лет")
