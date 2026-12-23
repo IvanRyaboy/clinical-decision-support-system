@@ -11,7 +11,21 @@ from pydantic import BaseModel, Field, ValidationError
 
 class RuleCondition(BaseModel):
     fact: str
-    op: Literal["==", "!=", ">=", ">", "<=", "<", "in"] = "=="
+    op: Literal[
+        "==",
+        "!=",
+        ">=",
+        ">",
+        "<=",
+        "<",
+        "in",
+        # АД: факт — строка "120/80". Порог — число; у bp_ge — строка "180/120".
+        "bp_systolic_ge",
+        "bp_systolic_lt",
+        "bp_diastolic_ge",
+        "bp_diastolic_lt",
+        "bp_ge",  # оба: систолическое >= И диастолическое >=
+    ] = "=="
     value: str | float | int | bool | list[str | float | int] | None = None
     assertion_status: Literal["present", "absent", "possible", "conditional"] | None = None
     # assertion_status=None → любой статус

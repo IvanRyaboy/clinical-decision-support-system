@@ -3,8 +3,12 @@
 Шаги: health, auth, login, gateway /recommend, SSE-стрим, audit (цепочка хэшей),
 audit actor_id, identity (JWT), extraction (stub / llm), SSE streaming generate,
 retrieval (hybrid search), recommend с источниками (нужен выполненный ingest),
-rules DSL (derived facts, 9 правил).
+rules DSL (derived facts, BP-операторы, 11 правил).
 Выход с кодом 1 при первой ошибке.
+
+Запускать из .venv проекта, не из системного Python:
+    .venv\\Scripts\\python.exe scripts/verify.py
+    source .venv/bin/activate && python scripts/verify.py
 """
 
 from __future__ import annotations
@@ -16,7 +20,18 @@ import sys
 import uuid
 from pathlib import Path
 
-import httpx
+try:
+    import httpx
+except ImportError:
+    print(
+        "ERROR: httpx not found. Run from .venv:\n"
+        "  source .venv/bin/activate    (Linux/macOS)\n"
+        "  .venv\\Scripts\\activate       (Windows)\n"
+        "  pip install -e .  (if not installed)\n"
+        "verify.py must be run from the project virtual environment, not system Python.",
+        file=sys.stderr,
+    )
+    sys.exit(1)
 
 PATIENT_ID = "00000000-0000-0000-0000-000000000001"
 TEXT = "кашель 3 дня, температура 38.5"
@@ -404,6 +419,8 @@ def check_rules_cases(token: str | None) -> None:
         ("принимает парацетамол, печёночная недостаточность", ["paracetamol-liver-critical"], True),
         ("принимает ибупрофен, жк кровотечение", ["ibuprofen-gi-critical"], True),
         ("диагноз пневмония", ["pneumonia-antibiotics-info"], False),
+        ("АД 180/120, головная боль", ["hypertensive-crisis"], True),
+        ("АД 165/105", ["hypertensive-urgency"], False),
     ]
     with httpx.Client(timeout=90.0) as client:
         health = client.get("http://127.0.0.1:8002/health")
@@ -412,11 +429,11 @@ def check_rules_cases(token: str | None) -> None:
         assert health_body.get("status") == "ok", health_body
         checks = health_body.get("checks") or {}
         assert checks.get("ruleset_loaded") is True, checks
-        assert checks.get("rules_count") == 9, checks
+        assert checks.get("rules_count") == 11, checks
         listed = client.get("http://127.0.0.1:8002/rules")
         assert listed.status_code == 200, f"GET /rules -> {listed.status_code}: {listed.text[:200]}"
         rules = listed.json().get("rules") or []
-        assert len(rules) == 9, f"GET /rules: ожидалось 9 правил, получено {len(rules)}"
+        assert len(rules) == 11, f"GET /rules: ожидалось 11 правил, получено {len(rules)}"
 
         for text, expected_ids, expect_critical in cases:
             r = client.post(

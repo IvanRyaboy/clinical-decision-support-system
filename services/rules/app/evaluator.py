@@ -44,7 +44,51 @@ def _role_matches(cond: RuleCondition, fact: ClinicalFact) -> bool:
     return False
 
 
+def _parse_bp(value: object) -> tuple[float, float] | None:
+    """Парсит '120/80' или '120 / 80' → (120.0, 80.0). Возвращает None если не парсится."""
+    if isinstance(value, (tuple, list)) and len(value) == 2:
+        try:
+            return float(value[0]), float(value[1])
+        except (TypeError, ValueError):
+            return None
+    if isinstance(value, str):
+        parts = value.replace(" ", "").split("/")
+        if len(parts) != 2:
+            return None
+        try:
+            return float(parts[0]), float(parts[1])
+        except ValueError:
+            return None
+    return None
+
+
+def _bp_matches(cond: RuleCondition, fact: ClinicalFact) -> bool:
+    parsed = _parse_bp(fact.value)
+    if parsed is None:
+        return False
+    systolic, diastolic = parsed
+    if cond.op == "bp_ge":
+        target = _parse_bp(cond.value)
+        return target is not None and systolic >= target[0] and diastolic >= target[1]
+    try:
+        threshold = float(cond.value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return False
+    if cond.op == "bp_systolic_ge":
+        return systolic >= threshold
+    if cond.op == "bp_systolic_lt":
+        return systolic < threshold
+    if cond.op == "bp_diastolic_ge":
+        return diastolic >= threshold
+    if cond.op == "bp_diastolic_lt":
+        return diastolic < threshold
+    return False
+
+
 def _direct_value_matches(cond: RuleCondition, fact: ClinicalFact) -> bool:
+    # BP-операторы обрабатываются первыми: строка "120/80" не должна попасть в float().
+    if cond.op.startswith("bp_"):
+        return _bp_matches(cond, fact)
     if cond.op == "==" and cond.value is None:
         return True
     if cond.op == "==" and _values_equal(fact.value, cond.value):

@@ -4,8 +4,10 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from services.rules.app.dsl import load_ruleset
-from services.rules.app.evaluator import evaluate
+import pytest
+
+from services.rules.app.dsl import RuleCondition, load_ruleset
+from services.rules.app.evaluator import _match_condition, _parse_bp, evaluate
 from shared.schemas import ClinicalFact
 
 RULESET = load_ruleset(str(Path(__file__).resolve().parents[2] / "data" / "rules" / "rules_v1.json"))
@@ -111,6 +113,83 @@ def test_no_facts_no_hits() -> None:
     hits, derived = evaluate(RULESET, [])
     assert hits == []
     assert derived == []
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("120/80", (120.0, 80.0)),
+        ("120 / 80", (120.0, 80.0)),
+        ([120, 80], (120.0, 80.0)),
+        ("120", None),
+        (120, None),
+        (None, None),
+        ("н/д", None),
+    ],
+)
+def test_parse_bp_variants(raw: object, expected: tuple[float, float] | None) -> None:
+    assert _parse_bp(raw) == expected
+
+
+def test_hypertensive_crisis() -> None:
+    hits, derived = evaluate(RULESET, [_fact("blood_pressure", value="180/120")])
+    hit = next(item for item in hits if item.rule_id == "hypertensive-crisis")
+    assert hit.severity == "critical"
+    assert "180/120" in hit.explanation
+    assert derived == []
+    assert "fever-derived" not in _ids(hits)
+
+
+def test_hypertensive_urgency() -> None:
+    hits, _ = evaluate(RULESET, [_fact("blood_pressure", value="165/105")])
+    assert _ids(hits) == ["hypertensive-urgency"]
+    assert hits[0].severity == "warning"
+
+
+def test_bp_below_urgency() -> None:
+    hits, _ = evaluate(RULESET, [_fact("blood_pressure", value="150/95")])
+    assert hits == []
+
+
+def test_bp_ge_boundary() -> None:
+    hits, _ = evaluate(RULESET, [_fact("blood_pressure", value="180/119")])
+    assert _ids(hits) == ["hypertensive-urgency"]
+
+
+def test_bp_ge_exact() -> None:
+    # Правила не взаимоисключающие: urgency тоже срабатывает, но криз идёт первым.
+    hits, _ = evaluate(RULESET, [_fact("blood_pressure", value="180/120")])
+    assert _ids(hits) == ["hypertensive-crisis", "hypertensive-urgency"]
+
+
+@pytest.mark.parametrize("raw", ["н/д", "высокое", "180", "180/", None])
+def test_bp_malformed(raw: str | None) -> None:
+    hits, _ = evaluate(RULESET, [_fact("blood_pressure", value=raw)])
+    assert hits == []
+
+
+@pytest.mark.parametrize(
+    ("op", "threshold", "matches"),
+    [
+        ("bp_systolic_lt", 121, True),
+        ("bp_systolic_lt", 120, False),
+        ("bp_diastolic_lt", 81, True),
+        ("bp_diastolic_lt", 80, False),
+        ("bp_systolic_ge", "abc", False),
+        ("bp_ge", "180", False),
+    ],
+)
+def test_bp_operator_thresholds(op: str, threshold: str | int, matches: bool) -> None:
+    condition = RuleCondition.model_validate(
+        {"fact": "blood_pressure", "op": op, "value": threshold}
+    )
+    fact = _fact("blood_pressure", value="120/80")
+    assert (_match_condition(condition, [fact]) is not None) is matches
+
+
+def test_ruleset_version_updated() -> None:
+    assert RULESET.ruleset_version == "0.8.1"
+    assert len(RULESET.rules) == 11
 
 
 def test_priority_order() -> None:

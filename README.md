@@ -1,7 +1,7 @@
 # CDSS — диагностическая система поддержки врачебных решений
 
 Десктоп-клиент на PySide6 (нативный процесс на хосте) и бэкенд из микросервисов в Docker Desktop.
-Python 3.11+.
+Python 3.11+. Backend в Docker собран на 3.11. Скрипты на хосте (`scripts/verify.py`, клиент) запускайте из `.venv`: системный Python без зависимостей проекта не подходит. Проверено на Python 3.11–3.13; на 3.14 используйте `.venv`.
 
 ## Быстрый старт
 
@@ -185,14 +185,14 @@ Gateway собирает рекомендацию узлом `node_generate`. Р
 
 ### Корпус и ingest
 
-Корпус — `data/guidelines/synthetic_v1.jsonl` (18 чанков по 200–500 символов), лежит в git.
+Корпус — `data/guidelines/synthetic_v1.jsonl` (20 чанков по 200–500 символов), лежит в git.
 Поля: `id`, `source`, `section`, `text`.
 
 ```bash
 docker compose build                 # после обновления кода фазы 7: новые зависимости
 docker compose up -d
 docker compose run --rm retrieval python scripts/ingest_guidelines.py
-# Ingested 18 chunks into guidelines, dim=384
+# Ingested 20 chunks into guidelines, dim=384
 ```
 
 `data/` и `scripts/` уже смонтированы в контейнеры, дополнительный `-v` не нужен.
@@ -295,13 +295,32 @@ Invoke-RestMethod -Method Post http://127.0.0.1:8003/search -ContentType 'applic
 | `pneumonia-antibiotics-info` | info | диагноз пневмония | Синтетическая сводка CDSS: Пневмония |
 | `fever-cough-workup-info` | info | `fever_present` + кашель | Синтетическая сводка CDSS: Кашель; Пневмония |
 | `aspirin-reye-info` | info | аспирин | Синтетическая сводка CDSS: Аспирин |
+| `hypertensive-crisis` | critical | АД ≥ 180/120 (оба порога), priority 0 | Синтетическая сводка CDSS: Гипертонический криз |
+| `hypertensive-urgency` | warning | АД ≥ 160/100 (оба порога), priority 15 | Синтетическая сводка CDSS: Гипертония |
 
-Проверка: `GET http://127.0.0.1:8002/health` (`ruleset_loaded`, `rules_count=9`), `GET http://127.0.0.1:8002/rules`. Если rules-сервис недоступен, `/recommend` отвечает 200 с пустыми `rule_hits`.
+Всего 11 правил, `ruleset_version` 0.8.1.
+
+Проверка: `GET http://127.0.0.1:8002/health` (`ruleset_loaded`, `rules_count=11`), `GET http://127.0.0.1:8002/rules`. Если rules-сервис недоступен, `/recommend` отвечает 200 с пустыми `rule_hits`.
+
+### BP-операторы
+
+`value` факта `blood_pressure` — строка `"120/80"`. Для неё в DSL есть отдельные операторы:
+
+| op | `value` в условии | срабатывает, если |
+|---|---|---|
+| `bp_systolic_ge` / `bp_systolic_lt` | число, например `180` | систолическое ≥ / < порога |
+| `bp_diastolic_ge` / `bp_diastolic_lt` | число, например `120` | диастолическое ≥ / < порога |
+| `bp_ge` | строка `"180/120"` | систолическое ≥ 180 **и** диастолическое ≥ 120 |
+
+Парсятся `"120/80"` и `"120 / 80"`. Если значение не разбирается (`None`, `"н/д"`, одно число), правило не срабатывает.
 
 ### Ограничения фазы 8
 
-- hypertensive-crisis (АД ≥ 180/120) не реализовано: `value` для `blood_pressure` — строка `"120/80"`; нужен отдельный DSL-оператор (`bp_systolic_ge` / `bp_diastolic_ge`). Отложено на фазу 8.x.
-- Многошаговый forward chaining (> 1 прохода) не реализован. Для текущих 9 правил достаточно; при росте — durable_rules/Drools.
+- Криз требует **обоих** порогов: `200/110` или `150/125` дадут не `hypertensive-crisis`, а в лучшем случае warning либо ничего. Во многих рекомендациях критерий — систолическое **или** диастолическое; до клинического использования порог нужно согласовать.
+- `hypertensive-urgency` не исключает криз: при АД ≥ 180/120 в hits попадают оба правила (криз первым), хотя текст urgency говорит «без критериев криза».
+- Условия `all` сопоставляются с фактами независимо: при нескольких измерениях АД пороги `hypertensive-urgency` могут набраться из разных измерений.
+- Многошаговый forward chaining (> 1 прохода) не реализован. Для текущих 11 правил достаточно; при росте — durable_rules/Drools.
+- Полная шкала CRB-65 (возраст, ЧДД, сознание) — фаза 9.
 - Правила опираются на `canonical_entity`, не на SNOMED/LOINC/RxNorm. Терминологический grounding — фаза 10.
 - Отдельного UI-экрана «Правила» нет: hits видны в RecommendPanel в ответе `/recommend` и в SSE `done.hits`.
 
@@ -381,8 +400,18 @@ curl http://127.0.0.1:8008/health   # identity
 
 Состояние инфраструктуры: `docker compose ps` (postgres и qdrant должны быть `healthy`).
 
-Сквозная проверка всего стека (нужен запущенный `docker compose up`): `python scripts/verify.py`.
-При `AUTH_REQUIRED=true` скрипт проверяет 401 без токена, логинится и убеждается, что audit пишет `actor_id` пользователя.
+Сквозная проверка всего стека (нужен запущенный `docker compose up`) — только из `.venv`, не из системного Python:
+
+```bash
+source .venv/bin/activate  # Windows: .venv\Scripts\activate
+python scripts/verify.py
+```
+
+```powershell
+.\.venv\Scripts\python.exe scripts\verify.py
+```
+
+Если `httpx` не установлен (типичный случай — системный Python), guard печатает в stderr `ERROR: httpx not found. Run from .venv: …` с командами активации и завершается с кодом 1 без traceback. При `AUTH_REQUIRED=true` скрипт проверяет 401 без токена, логинится и убеждается, что audit пишет `actor_id` пользователя.
 
 ### Как запускать тесты
 

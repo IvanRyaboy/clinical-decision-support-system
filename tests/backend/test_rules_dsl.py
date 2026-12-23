@@ -23,6 +23,29 @@ def test_invalid_op_is_validation_error() -> None:
         RuleCondition.model_validate({"fact": "body_temperature", "op": "~="})
 
 
+@pytest.mark.parametrize(
+    ("op", "value"),
+    [
+        ("bp_systolic_ge", 180),
+        ("bp_systolic_lt", 180),
+        ("bp_diastolic_ge", 120),
+        ("bp_diastolic_lt", 120),
+        ("bp_ge", "180/120"),
+    ],
+)
+def test_bp_ops_are_accepted(op: str, value: int | str) -> None:
+    condition = RuleCondition.model_validate(
+        {"fact": "blood_pressure", "op": op, "value": value}
+    )
+    assert condition.op == op
+    assert condition.value == value
+
+
+def test_unknown_bp_op_is_validation_error() -> None:
+    with pytest.raises(ValidationError):
+        RuleCondition.model_validate({"fact": "blood_pressure", "op": "bp_le", "value": "90/60"})
+
+
 def test_duplicate_rule_ids_raise_runtime_error(tmp_path: Path) -> None:
     payload = {
         "ruleset_version": "0.0.1",
@@ -49,9 +72,12 @@ def test_duplicate_rule_ids_raise_runtime_error(tmp_path: Path) -> None:
 
 def test_load_real_ruleset() -> None:
     ruleset = load_ruleset(str(RULESET_PATH))
-    assert ruleset.ruleset_version == "0.8.0"
-    assert len(ruleset.rules) == 9
-    assert len({rule.id for rule in ruleset.rules}) == 9
+    assert ruleset.ruleset_version == "0.8.1"
+    assert len(ruleset.rules) == 11
+    assert len({rule.id for rule in ruleset.rules}) == 11
+    priorities = {rule.id: rule.priority for rule in ruleset.rules}
+    assert priorities["hypertensive-crisis"] == 0
+    assert priorities["hypertensive-urgency"] == 15
 
 
 def test_broken_file_raises_runtime_error(tmp_path: Path) -> None:
