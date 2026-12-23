@@ -351,9 +351,12 @@ Invoke-RestMethod -Method Post http://127.0.0.1:8003/search -ContentType 'applic
   Реестр читается при старте (`PATIENTS_PATH`); после правки файла —
   `docker compose restart ehr_connector`. `/health`: `checks.patients_loaded`, `checks.count`.
   Если файл не читается, сервис стартует с `status="degraded"` и всем отдаёт встроенный default.
-- Gateway: `node_load_patient` — первый узел графа. Он получает FHIR Patient (таймаут 2 с,
+- Gateway: `node_load_patient` выполняется параллельно с `node_extract`
+  (`START` → обе ветви → `node_evaluate_rules`). Он получает FHIR Patient (таймаут 2 с,
   `EHR_TIMEOUT_SECONDS`; по таймауту warning `ehr_connector_timeout`), считает возраст и передаёт `patient_age`, `patient_sex` в `RuleEvaluationRequest`. FHIR `gender`,
-  отличный от `male`/`female`, превращается в `unknown`.
+  отличный от `male`/`female`, превращается в `unknown`. При недоступном `ehr_connector`
+  `/recommend` занимает ~5 с (таймаут EHR 2 с спрятан за LLM-извлечением), в здоровом
+  состоянии — ~4.2 с.
 - `patient_age` и `patient_sex` есть в `Recommendation`, в SSE-событии `done` и в audit
   `recommendation_completed`.
 - Evaluator добавляет pseudo-facts `patient_age`, `patient_sex` в working facts. Это не derived
@@ -374,9 +377,9 @@ Invoke-RestMethod -Method Post http://127.0.0.1:8003/search -ContentType 'applic
   взрослом или неизвестном `patient_id` пациент считается взрослым. Ограничение 7.x закрыто лишь
   для пациентов, заведённых в реестре.
 - При недоступности `ehr_connector` возраст `None`: возрастные правила не срабатывают, retrieval
-  работает как для взрослого (в том числе для ребёнка), а ответ задерживается на 2 с. Замер на
-  dev-стенде: медиана `/recommend` 7.0 с против 4.2 с при работающем сервисе (остальной разброс —
-  LLM).
+  работает как для взрослого (в том числе для ребёнка). Таймаут EHR 2 с идёт параллельно с
+  extraction, поэтому degraded median `/recommend` ~5.0 с (было 7.0 с), max ~7–8 с; при
+  работающем сервисе медиана ~4.2 с (разброс — LLM).
 - Ребёнок может не получить детский источник, если в корпусе его нет по теме или запрос лексически
   беден: фильтр не добавляет релевантности, а только убирает взрослые чанки.
 - Источники с нейтральным названием (астма, пневмония, парацетамол) со взрослыми порогами ребёнку
@@ -517,6 +520,8 @@ Docker Desktop на Windows пробрасывает порты только н�
 - v0.7 — фаза 9: FHIR Patient из реестра, CRB-65 partial, age-aware retrieval.
 - v0.7.1 — fix: `exclude_source_terms` применяется до порога (в v0.7 ребёнок мог остаться без
   детского источника); overfetch `top_k * 5`; таймаут `ehr_connector` 2 с.
+- v0.7.2 — fix: `node_load_patient` параллельно с `node_extract`; degraded median `/recommend`
+  при недоступном EHR ~5 с вместо 7 с.
 
 ## Структура проекта
 

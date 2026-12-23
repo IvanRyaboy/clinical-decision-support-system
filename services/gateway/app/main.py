@@ -35,9 +35,9 @@ SERVICE = "gateway"
 T = TypeVar("T", bound=BaseModel)
 
 _NEXT_STEP_AFTER = {
-    "node_extract": "rules",
     "node_retrieve": "generate",
 }
+_PARALLEL_BEFORE_RULES = frozenset({"node_load_patient", "node_extract"})
 
 
 @asynccontextmanager
@@ -232,6 +232,8 @@ async def recommend_stream(
         config = _thread_config(patient_id, emit_tokens=True)
         merged: dict[str, Any] = dict(state_in)
         generate_step_sent = False
+        rules_step_sent = False
+        finished_before_rules: set[str] = set()
         usage: dict[str, Any] | None = None
         try:
             yield _sse("step", {"node": "extract"})
@@ -259,6 +261,14 @@ async def recommend_stream(
                 for node_name, node_update in data.items():
                     if isinstance(node_update, dict):
                         merged.update(node_update)
+                    if node_name in _PARALLEL_BEFORE_RULES:
+                        finished_before_rules.add(node_name)
+                        if (
+                            not rules_step_sent
+                            and finished_before_rules == _PARALLEL_BEFORE_RULES
+                        ):
+                            yield _sse("step", {"node": "rules"})
+                            rules_step_sent = True
                     next_step = _NEXT_STEP_AFTER.get(node_name)
                     if node_name == "node_evaluate_rules":
                         # conditional_retrieve не стримим: сразу следующий рабочий шаг.

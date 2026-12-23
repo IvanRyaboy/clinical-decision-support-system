@@ -1,9 +1,9 @@
-"""LangGraph-оркестрация: load_patient → extract → rules → retrieve? → generate."""
+"""LangGraph-оркестрация: load_patient ∥ extract → rules → retrieve? → generate."""
 
 import asyncio
 import json
 from datetime import date
-from typing import Any, TypedDict
+from typing import Annotated, Any, TypedDict
 from uuid import UUID
 
 import httpx
@@ -61,6 +61,27 @@ _ADULT_EXCLUDE_TERMS = ("взросл",)
 _ADULT_AGE = 18
 
 
+def _merge_events(current: list[str] | None, update: list[str] | None) -> list[str]:
+    """Склеивает events параллельных узлов; последовательный снимок заменяет целиком.
+
+    Узлы возвращают полный список previous+step. Без reducer LangGraph отвергает
+    одновременную запись load_patient и extract в один ключ.
+    """
+    left = list(current or [])
+    right = list(update or [])
+    if not left:
+        return right
+    if right[: len(left)] == left:
+        return right
+    merged = list(left)
+    seen = set(left)
+    for item in right:
+        if item not in seen:
+            merged.append(item)
+            seen.add(item)
+    return merged
+
+
 class RecommendationState(TypedDict):
     patient_id: str
     input_text: str
@@ -71,7 +92,7 @@ class RecommendationState(TypedDict):
     retrieved: list[dict]
     summary: str
     requires_review: bool
-    events: list[str]
+    events: Annotated[list[str], _merge_events]
     usage: dict | None
     actor_id: str
     actor_email: str
@@ -482,7 +503,8 @@ def build_graph():
     builder.add_node("node_generate", node_generate)
 
     builder.add_edge(START, "node_load_patient")
-    builder.add_edge("node_load_patient", "node_extract")
+    builder.add_edge(START, "node_extract")
+    builder.add_edge("node_load_patient", "node_evaluate_rules")
     builder.add_edge("node_extract", "node_evaluate_rules")
     builder.add_edge("node_evaluate_rules", "node_conditional_retrieve")
     builder.add_conditional_edges(

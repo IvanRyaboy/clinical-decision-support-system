@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
+import time
 from collections.abc import AsyncIterator
 from datetime import date
 from pathlib import Path
@@ -215,8 +217,10 @@ def _assert_stream_contract(events: list[tuple[str, dict[str, Any]]]) -> None:
     steps = [data.get("node") for name, data in events if name == "step"]
     assert steps[0] == "extract"
     assert "rules" in steps
+    assert steps.index("extract") < steps.index("rules")
     assert "retrieve" in steps
     assert "generate" in steps
+    assert steps.index("rules") < steps.index("retrieve")
     generate_at = next(
         i for i, (name, data) in enumerate(events) if name == "step" and data.get("node") == "generate"
     )
@@ -376,6 +380,132 @@ async def test_ehr_timeout_is_short_and_logged(
 
 def test_ehr_timeout_default() -> None:
     assert type(settings).model_fields["ehr_timeout_seconds"].default == 2.0
+
+
+async def _sleep(delay: float) -> None:
+    """Реальная пауза: autouse-фикстура глушит asyncio.sleep в graph.py и в процессе."""
+    loop = asyncio.get_running_loop()
+    done = loop.create_future()
+    loop.call_later(delay, done.set_result, None)
+    await done
+
+
+def _delay_upstreams(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    load_delay: float,
+    extract_delay: float,
+    load_error: Exception | None = None,
+    birth_date: str = "1950-01-01",
+    gender: str = "female",
+) -> tuple[dict[str, float], dict[str, dict[str, Any]]]:
+    """Задержки EHR/extract и метки старта/финиша, чтобы проверить перекрытие ветвей."""
+    marks: dict[str, float] = {}
+    sent: dict[str, dict[str, Any]] = {}
+    mocked_get = httpx.AsyncClient.get
+    mocked_post = httpx.AsyncClient.post
+
+    async def delayed_get(self: httpx.AsyncClient, url: Any, *args: Any, **kwargs: Any):
+        if "/patient/" not in str(url):
+            return await mocked_get(self, url, *args, **kwargs)
+        marks["load_start"] = time.perf_counter()
+        await _sleep(load_delay)
+        marks["load_end"] = time.perf_counter()
+        if load_error is not None:
+            raise load_error
+        return _FakeResponse(_fhir_patient(birth_date, gender))
+
+    async def delayed_post(self: httpx.AsyncClient, url: Any, *args: Any, **kwargs: Any):
+        url_str = str(url)
+        if isinstance(getattr(self, "_transport", None), ASGITransport):
+            return await mocked_post(self, url, *args, **kwargs)
+        if "/extract" in url_str:
+            marks["extract_start"] = time.perf_counter()
+            await _sleep(extract_delay)
+            marks["extract_end"] = time.perf_counter()
+        sent[url_str.rsplit("/", 1)[-1]] = kwargs["json"]
+        return await mocked_post(self, url, *args, **kwargs)
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", delayed_get)
+    monkeypatch.setattr(httpx.AsyncClient, "post", delayed_post)
+    return marks, sent
+
+
+async def test_load_patient_and_extract_run_in_parallel(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(settings, "generate_mode", "template")
+    marks, sent = _delay_upstreams(monkeypatch, load_delay=0.30, extract_delay=0.15)
+    started = time.perf_counter()
+    body = await _recommend(client)
+    elapsed = time.perf_counter() - started
+    assert marks["load_start"] < marks["extract_end"]
+    assert marks["extract_start"] < marks["load_end"]
+    # Последовательно было бы ≥ 0.45 с только на EHR+extract.
+    assert elapsed < 0.70
+    age = _age_from_birthdate("1950-01-01")
+    assert sent["evaluate"]["patient_age"] == age
+    assert sent["evaluate"]["patient_sex"] == "female"
+    assert sent["evaluate"]["facts"]
+    assert body["patient_age"] == age
+    assert body["facts"]
+
+
+async def test_rules_run_after_ehr_timeout_in_parallel_graph(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(settings, "generate_mode", "template")
+    marks, sent = _delay_upstreams(
+        monkeypatch,
+        load_delay=0.20,
+        extract_delay=0.05,
+        load_error=httpx.ReadTimeout("slow"),
+    )
+    body = await _recommend(client)
+    assert marks["load_start"] < marks["extract_end"]
+    assert marks["extract_start"] < marks["load_end"]
+    assert sent["evaluate"]["patient_age"] is None
+    assert sent["evaluate"]["patient_sex"] is None
+    assert sent["evaluate"]["facts"]
+    assert body["patient_age"] is None
+    assert body["rule_hits"]
+
+
+async def test_stream_rules_step_waits_for_parallel_nodes(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(settings, "generate_mode", "template")
+    _delay_upstreams(monkeypatch, load_delay=0.30, extract_delay=0.05)
+    started = time.perf_counter()
+    rules_at: float | None = None
+    lines: list[str] = []
+    current_event: str | None = None
+    async with client.stream(
+        "GET",
+        "/recommend/stream",
+        params={
+            "patient_id": "00000000-0000-0000-0000-000000000001",
+            "text": "кашель 3 дня, температура 38.5",
+        },
+        headers=auth_headers(),
+    ) as response:
+        assert response.status_code == 200
+        async for line in response.aiter_lines():
+            lines.append(line)
+            stripped = line.strip("\r")
+            if stripped.startswith("event:"):
+                current_event = stripped.split(":", 1)[1].strip()
+            elif stripped.startswith("data:") and current_event == "step":
+                payload = json.loads(stripped.split(":", 1)[1].strip() or "{}")
+                if payload.get("node") == "rules" and rules_at is None:
+                    rules_at = time.perf_counter() - started
+    events = _parse_sse(lines)
+    _assert_stream_contract(events)
+    assert rules_at is not None
+    # extract заканчивается через 0.05 с; rules ждёт ещё и EHR (~0.30 с).
+    assert rules_at >= 0.25
+    steps = [data.get("node") for name, data in events if name == "step"]
+    assert "load_patient" not in steps
 
 
 def test_age_from_birthdate() -> None:
