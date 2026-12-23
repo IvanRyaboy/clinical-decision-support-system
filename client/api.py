@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from collections.abc import AsyncIterator, Callable
 from typing import Any
 from urllib.parse import urlparse, urlunparse
@@ -24,7 +25,11 @@ SERVICE_PORTS: dict[str, int] = {
     "identity": 8008,
 }
 
-IDENTITY_BASE_URL = "http://localhost:8008"
+# Loopback IPv4: на Windows PowerShell localhost сначала резолвится в ::1 (~21 с).
+DEFAULT_GATEWAY_URL = "http://127.0.0.1:8000"
+DEFAULT_IDENTITY_URL = "http://127.0.0.1:8008"
+IDENTITY_BASE_URL = os.environ.get("CLIENT_IDENTITY_URL", DEFAULT_IDENTITY_URL)
+HEALTH_TIMEOUT_SECONDS = 3.0
 
 
 class UnauthorizedError(Exception):
@@ -34,11 +39,15 @@ class UnauthorizedError(Exception):
 class CDSSApi:
     def __init__(
         self,
-        base_url: str = "http://localhost:8000",
-        identity_base_url: str = IDENTITY_BASE_URL,
+        base_url: str | None = None,
+        identity_base_url: str | None = None,
     ) -> None:
-        self.base_url = base_url.rstrip("/")
-        self.identity_base_url = identity_base_url.rstrip("/")
+        self.base_url = (
+            base_url or os.environ.get("CLIENT_GATEWAY_URL") or DEFAULT_GATEWAY_URL
+        ).rstrip("/")
+        self.identity_base_url = (
+            identity_base_url or os.environ.get("CLIENT_IDENTITY_URL") or DEFAULT_IDENTITY_URL
+        ).rstrip("/")
         self._client = httpx.AsyncClient(timeout=60.0)
         self._token: str | None = None
         self._on_unauthorized: Callable[[], None] | None = None
@@ -69,7 +78,7 @@ class CDSSApi:
 
     def _url_for_port(self, port: int) -> str:
         parsed = urlparse(self.base_url)
-        hostname = parsed.hostname or "localhost"
+        hostname = parsed.hostname or "127.0.0.1"
         scheme = parsed.scheme or "http"
         netloc = f"{hostname}:{port}"
         return urlunparse((scheme, netloc, "", "", "", "")).rstrip("/")
@@ -82,7 +91,7 @@ class CDSSApi:
     async def _check_health(self, service: str) -> tuple[str, bool]:
         url = f"{self._url_for_service(service)}/health"
         try:
-            response = await self._client.get(url)
+            response = await self._client.get(url, timeout=HEALTH_TIMEOUT_SECONDS)
             if response.status_code != 200:
                 return service, False
             payload = response.json()

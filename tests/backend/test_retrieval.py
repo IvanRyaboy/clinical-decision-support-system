@@ -65,7 +65,7 @@ async def memory_client(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[AsyncQ
 
     # Эндпоинты закрывают клиент после запроса — in-memory данные должны пережить это.
     monkeypatch.setattr(client, "close", _keep_open)
-    monkeypatch.setattr(retrieval_main, "make_client", lambda: client)
+    monkeypatch.setattr(retrieval_main, "make_client", lambda *args, **kwargs: client)
     yield client
     await real_close()
 

@@ -11,6 +11,9 @@ from shared.logging import RequestLoggingMiddleware, configure_logging
 from shared.schemas import HealthStatus, RetrievalChunk, RetrievalRequest, RetrievalResult
 
 SERVICE = "retrieval"
+# Короткий таймаут только для /health: индикатор status-панели должен краснеть быстро.
+# /search оставляет make_client() с таймаутом 5 с.
+HEALTH_QDRANT_TIMEOUT = 1.5
 
 
 async def _warmup_models() -> None:
@@ -42,9 +45,12 @@ async def health() -> HealthStatus:
     # Нет коллекции — это нормально до ingest; degraded только при недоступном Qdrant.
     checks = {"qdrant": False, "collection": False}
     try:
-        client = make_client()
+        client = make_client(timeout=HEALTH_QDRANT_TIMEOUT)
         try:
-            checks["collection"] = await client.collection_exists(COLLECTION)
+            checks["collection"] = await asyncio.wait_for(
+                client.collection_exists(COLLECTION),
+                timeout=HEALTH_QDRANT_TIMEOUT,
+            )
             checks["qdrant"] = True
         finally:
             await client.close()

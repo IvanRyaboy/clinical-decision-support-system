@@ -8,7 +8,7 @@ Python 3.11+.
 ```bash
 cp .env.example .env
 docker compose up --build -d
-curl http://localhost:8000/health
+curl http://127.0.0.1:8000/health
 ```
 
 В PowerShell: `Copy-Item .env.example .env`.
@@ -241,7 +241,7 @@ Retrieval — best-effort: если Qdrant или сервис недоступ�
 ### Как проверить
 
 ```bash
-curl -X POST http://localhost:8003/search -H 'Content-Type: application/json' \
+curl -X POST http://127.0.0.1:8003/search -H 'Content-Type: application/json' \
   -d '{"query":"лихорадка 38.5","top_k":5}'
 ```
 
@@ -249,7 +249,7 @@ curl -X POST http://localhost:8003/search -H 'Content-Type: application/json' \
 
 ```powershell
 $body = [Text.Encoding]::UTF8.GetBytes('{"query":"лихорадка 38.5","top_k":5}')
-Invoke-RestMethod -Method Post http://localhost:8003/search -ContentType 'application/json' -Body $body
+Invoke-RestMethod -Method Post http://127.0.0.1:8003/search -ContentType 'application/json' -Body $body
 ```
 
 ## Authentication (phase 6b)
@@ -270,17 +270,17 @@ Invoke-RestMethod -Method Post http://localhost:8003/search -ContentType 'applic
 
 ```bash
 # без токена → 401
-curl -s -o /dev/null -w "%{http_code}\n" -X POST http://localhost:8000/recommend \
+curl -s -o /dev/null -w "%{http_code}\n" -X POST http://127.0.0.1:8000/recommend \
   -H "Content-Type: application/json" \
   --data-binary "{\"patient_id\":\"00000000-0000-0000-0000-000000000001\",\"text\":\"test\"}"
 
 # логин
-curl -s -X POST http://localhost:8008/auth/login \
+curl -s -X POST http://127.0.0.1:8008/auth/login \
   -H "Content-Type: application/json" \
   --data-binary "{\"email\":\"doctor@example.com\",\"password\":\"secret\"}"
 
 # с токеном → 200
-curl -s -o /dev/null -w "%{http_code}\n" -X POST http://localhost:8000/recommend \
+curl -s -o /dev/null -w "%{http_code}\n" -X POST http://127.0.0.1:8000/recommend \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer $TOKEN" \
   --data-binary "{\"patient_id\":\"00000000-0000-0000-0000-000000000001\",\"text\":\"test\"}"
@@ -306,21 +306,21 @@ python -m client.main
 
 Клиенту нужны поднятые сервисы на портах 8000–8008 (gateway, extraction, rules, retrieval,
 terminology, ehr_connector, audit, policy, identity). Если окно открылось, но индикаторы серые
-или запросы падают, проверьте `docker compose ps` и `curl http://localhost:8000/health`.
+или запросы падают, проверьте `docker compose ps` и `curl http://127.0.0.1:8000/health`.
 Подробности — в `client/README.md`.
 
 ## Проверка
 
 ```bash
-curl http://localhost:8000/health   # gateway
-curl http://localhost:8001/health   # extraction
-curl http://localhost:8002/health   # rules
-curl http://localhost:8003/health   # retrieval
-curl http://localhost:8004/health   # terminology
-curl http://localhost:8005/health   # ehr_connector
-curl http://localhost:8006/health   # audit
-curl http://localhost:8007/health   # policy
-curl http://localhost:8008/health   # identity
+curl http://127.0.0.1:8000/health   # gateway
+curl http://127.0.0.1:8001/health   # extraction
+curl http://127.0.0.1:8002/health   # rules
+curl http://127.0.0.1:8003/health   # retrieval
+curl http://127.0.0.1:8004/health   # terminology
+curl http://127.0.0.1:8005/health   # ehr_connector
+curl http://127.0.0.1:8006/health   # audit
+curl http://127.0.0.1:8007/health   # policy
+curl http://127.0.0.1:8008/health   # identity
 ```
 
 Ожидаемый ответ: `{"service":"<name>","status":"ok","checks":{},"version":"0.1.0"}`
@@ -355,6 +355,13 @@ docker compose run --rm gateway pytest tests/backend/ -m integration_llm -v
 ```
 
 По умолчанию маркер `integration_llm` отключён (`addopts` в `pyproject.toml`).
+
+## Известные ограничения
+
+### Windows / Docker Desktop: localhost и IPv6
+
+Docker Desktop на Windows пробрасывает порты только на IPv4. В PowerShell 5.1 (и в некоторых других оболочках) localhost сначала резолвится в ::1 и ждёт ~21 с, прежде чем откатиться на 127.0.0.1. Если запросы из PowerShell идут ~20 с при живом бэкенде — используйте 127.0.0.1 вместо localhost. Python/httpx откатывается на IPv4 почти мгновенно, поэтому клиент CDSS и verify.py не страдают.
+Все примеры в README и base_url в client/api.py уже используют 127.0.0.1.
 
 ## Структура проекта
 

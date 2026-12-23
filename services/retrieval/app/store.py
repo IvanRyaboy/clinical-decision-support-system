@@ -35,8 +35,8 @@ SPARSE_VECTOR = "text"
 _PREFETCH_FACTOR = 3
 
 
-def make_client() -> AsyncQdrantClient:
-    return AsyncQdrantClient(url=settings.qdrant_url, timeout=5, check_compatibility=False)
+def make_client(timeout: float = 5) -> AsyncQdrantClient:
+    return AsyncQdrantClient(url=settings.qdrant_url, timeout=timeout, check_compatibility=False)
 
 
 def point_id(chunk_id: str) -> str:
