@@ -145,7 +145,16 @@ def _match_when(rule: Rule, facts: list[ClinicalFact]) -> list[ClinicalFact]:
         if not any_matched:
             return []
         matched.extend(any_matched)
-    return matched
+    # Один факт проходит несколько условий: в hit он нужен один раз. Порядок первых
+    # вхождений сохраняется — от него зависит matched[0] в _render_explanation.
+    seen = set()
+    deduped = []
+    for f in matched:
+        key = (f.entity, f.canonical_entity, f.value, f.unit, f.assertion_status, f.evidence_quote)
+        if key not in seen:
+            seen.add(key)
+            deduped.append(f)
+    return deduped
 
 
 def _render_explanation(template: str, matched: list[ClinicalFact]) -> str:

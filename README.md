@@ -298,7 +298,7 @@ Invoke-RestMethod -Method Post http://127.0.0.1:8003/search -ContentType 'applic
 | `hypertensive-crisis` | critical | SBP ≥ 180 OR DBP ≥ 120, priority 0 | Синтетическая сводка CDSS: Гипертонический криз |
 | `hypertensive-urgency` | warning | (SBP ≥ 160 OR DBP ≥ 100) AND (SBP < 180 AND DBP < 120), priority 15 | Синтетическая сводка CDSS: Гипертония |
 
-Всего 11 правил, `ruleset_version` 0.8.3.
+Всего 11 правил, `ruleset_version` 0.8.4.
 
 Проверка: `GET http://127.0.0.1:8002/health` (`ruleset_loaded`, `rules_count=11`), `GET http://127.0.0.1:8002/rules`. Если rules-сервис недоступен, `/recommend` отвечает 200 с пустыми `rule_hits`.
 
@@ -318,7 +318,9 @@ Invoke-RestMethod -Method Post http://127.0.0.1:8003/search -ContentType 'applic
 
 ### Ограничения фазы 8
 
-- Условия сопоставляются с фактами независимо: при нескольких измерениях АД пороги `hypertensive-urgency` могут набраться из разных измерений, а криз по одному измерению не подавляет warning по другому. `{value}` в тексте warning берётся из измерения, прошедшего верхнюю границу, поэтому там может оказаться даже нормальное АД. Нужен same-fact grouping в evaluator — фаза 9.x.
+- Multi-BP: условия сопоставляются с фактами независимо. При двух измерениях АД в одном тексте возможно двойное срабатывание `hypertensive-crisis` + `hypertensive-urgency`: пороги warning набираются из разных измерений, а криз по одному измерению не подавляет warning по другому. Нужен same-fact grouping в evaluator — фаза 9.x.
+- `_render_explanation` берёт `{value}` и `{entity}` из `matched[0]` — первого факта, найденного по `all`. Для правил, где триггеры в `any`, а в `all` только ограничители (guards), в текст может попасть значение guard вместо триггера (`hypertensive-urgency` на «АД 120/80, повторно АД 170/95» показывал 120/80). С ruleset 0.8.4 `{value}` из `hypertensive-urgency` убран. Для других правил такого вида решение отложено до фазы 9.x (same-fact grouping или rule-level `render_value_from`). У `hypertensive-crisis` (только `any`) `{value}` — значение факта по первому сработавшему условию.
+- `supporting_facts` и `trace.matched_facts` дедуплицируются по `(entity, canonical_entity, value, unit, assertion_status, evidence_quote)`: факт, прошедший несколько условий, указывается один раз.
 - Многошаговый forward chaining (> 1 прохода) не реализован. Для текущих 11 правил достаточно; при росте — durable_rules/Drools.
 - Полная шкала CRB-65 (возраст, ЧДД, сознание) — фаза 9.
 - Правила опираются на `canonical_entity`, не на SNOMED/LOINC/RxNorm. Терминологический grounding — фаза 10.

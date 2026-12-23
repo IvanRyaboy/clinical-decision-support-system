@@ -273,8 +273,37 @@ def test_bp_operator_thresholds(op: str, threshold: str | int, matches: bool) ->
     assert (_match_condition(condition, [fact]) is not None) is matches
 
 
+def _urgency_hit(*values: str):
+    hits, _ = evaluate(RULESET, [_fact("blood_pressure", value=value) for value in values])
+    return next(hit for hit in hits if hit.rule_id == "hypertensive-urgency")
+
+
+def test_urgency_multi_bp_no_wrong_value_in_explanation() -> None:
+    explanation = _urgency_hit("120/80", "170/95").explanation.lower()
+    assert "120/80" not in explanation
+    assert "170/95" not in explanation
+
+
+def test_urgency_single_bp_generic_explanation() -> None:
+    explanation = _urgency_hit("170/95").explanation
+    assert explanation.startswith("АД в диапазоне повышения")
+    assert "170/95" not in explanation
+    assert "{value}" not in explanation
+
+
+def test_urgency_multi_bp_supporting_facts_deduped() -> None:
+    facts = _urgency_hit("120/80", "170/95").supporting_facts
+    assert len(facts) == 2
+    assert {fact.value for fact in facts} == {"120/80", "170/95"}
+
+
+def test_urgency_single_bp_supporting_facts_deduped() -> None:
+    facts = _urgency_hit("170/95").supporting_facts
+    assert [fact.value for fact in facts] == ["170/95"]
+
+
 def test_ruleset_version_updated() -> None:
-    assert RULESET.ruleset_version == "0.8.3"
+    assert RULESET.ruleset_version == "0.8.4"
     assert len(RULESET.rules) == 11
 
 
