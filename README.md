@@ -296,9 +296,9 @@ Invoke-RestMethod -Method Post http://127.0.0.1:8003/search -ContentType 'applic
 | `fever-cough-workup-info` | info | `fever_present` + кашель | Синтетическая сводка CDSS: Кашель; Пневмония |
 | `aspirin-reye-info` | info | аспирин | Синтетическая сводка CDSS: Аспирин |
 | `hypertensive-crisis` | critical | SBP ≥ 180 OR DBP ≥ 120, priority 0 | Синтетическая сводка CDSS: Гипертонический криз |
-| `hypertensive-urgency` | warning | 160 ≤ SBP < 180 AND 100 ≤ DBP < 120, priority 15 | Синтетическая сводка CDSS: Гипертония |
+| `hypertensive-urgency` | warning | (SBP ≥ 160 OR DBP ≥ 100) AND (SBP < 180 AND DBP < 120), priority 15 | Синтетическая сводка CDSS: Гипертония |
 
-Всего 11 правил, `ruleset_version` 0.8.2.
+Всего 11 правил, `ruleset_version` 0.8.3.
 
 Проверка: `GET http://127.0.0.1:8002/health` (`ruleset_loaded`, `rules_count=11`), `GET http://127.0.0.1:8002/rules`. Если rules-сервис недоступен, `/recommend` отвечает 200 с пустыми `rule_hits`.
 
@@ -318,8 +318,7 @@ Invoke-RestMethod -Method Post http://127.0.0.1:8003/search -ContentType 'applic
 
 ### Ограничения фазы 8
 
-- `hypertensive-urgency` требует **обоих** диапазонов: изолированное повышение (`170/95`, `150/110`) не даёт ни одного hit.
-- Условия сопоставляются с фактами независимо: при нескольких измерениях АД пороги `hypertensive-urgency` могут набраться из разных измерений, а криз по одному измерению не подавляет warning по другому.
+- Условия сопоставляются с фактами независимо: при нескольких измерениях АД пороги `hypertensive-urgency` могут набраться из разных измерений, а криз по одному измерению не подавляет warning по другому. `{value}` в тексте warning берётся из измерения, прошедшего верхнюю границу, поэтому там может оказаться даже нормальное АД. Нужен same-fact grouping в evaluator — фаза 9.x.
 - Многошаговый forward chaining (> 1 прохода) не реализован. Для текущих 11 правил достаточно; при росте — durable_rules/Drools.
 - Полная шкала CRB-65 (возраст, ЧДД, сознание) — фаза 9.
 - Правила опираются на `canonical_entity`, не на SNOMED/LOINC/RxNorm. Терминологический grounding — фаза 10.
@@ -449,6 +448,7 @@ Docker Desktop на Windows пробрасывает порты только н�
 ## История версий
 
 - v0.6.2 — fix: гипертонический криз = SBP ≥ 180 OR DBP ≥ 120 (в v0.6.1 требовались оба значения).
+- v0.6.3 — fix: `hypertensive-urgency` = (SBP ≥ 160 OR DBP ≥ 100) вне диапазона криза (в v0.6.2 требовались оба значения).
 
 ## Структура проекта
 

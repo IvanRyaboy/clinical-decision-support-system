@@ -190,6 +190,58 @@ def test_bp_below_urgency() -> None:
     assert _bp_ids("150/95") == []
 
 
+def test_urgency_isolated_systolic() -> None:
+    assert _bp_ids("170/95") == ["hypertensive-urgency"]
+
+
+def test_urgency_isolated_diastolic() -> None:
+    assert _bp_ids("150/110") == ["hypertensive-urgency"]
+
+
+def test_urgency_systolic_boundary_lower() -> None:
+    assert _bp_ids("160/80") == ["hypertensive-urgency"]
+
+
+def test_urgency_diastolic_boundary_lower() -> None:
+    assert _bp_ids("130/100") == ["hypertensive-urgency"]
+
+
+def test_urgency_both_boundaries() -> None:
+    assert _bp_ids("160/100") == ["hypertensive-urgency"]
+
+
+def test_urgency_upper_boundary_systolic() -> None:
+    assert _bp_ids("179/95") == ["hypertensive-urgency"]
+
+
+def test_urgency_upper_boundary_diastolic() -> None:
+    assert _bp_ids("150/119") == ["hypertensive-urgency"]
+
+
+def test_no_urgency_isolated_low() -> None:
+    assert _bp_ids("159/99") == []
+
+
+def test_crisis_excludes_urgency_systolic() -> None:
+    assert _bp_ids("180/95") == ["hypertensive-crisis"]
+
+
+def test_crisis_excludes_urgency_diastolic() -> None:
+    assert _bp_ids("150/120") == ["hypertensive-crisis"]
+
+
+def test_crisis_double_boundary() -> None:
+    assert _bp_ids("180/120") == ["hypertensive-crisis"]
+
+
+def test_crisis_severe_isolated_systolic() -> None:
+    assert _bp_ids("200/90") == ["hypertensive-crisis"]
+
+
+def test_crisis_severe_isolated_diastolic() -> None:
+    assert _bp_ids("150/130") == ["hypertensive-crisis"]
+
+
 def test_bp_ge_operator_still_works() -> None:
     condition = RuleCondition(fact="blood_pressure", op="bp_ge", value="180/120")
     assert _match_condition(condition, [_fact("blood_pressure", value="180/120")]) is not None
@@ -222,7 +274,7 @@ def test_bp_operator_thresholds(op: str, threshold: str | int, matches: bool) ->
 
 
 def test_ruleset_version_updated() -> None:
-    assert RULESET.ruleset_version == "0.8.2"
+    assert RULESET.ruleset_version == "0.8.3"
     assert len(RULESET.rules) == 11
 
 
