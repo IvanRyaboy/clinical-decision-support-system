@@ -82,6 +82,8 @@ def _bp_matches(cond: RuleCondition, fact: ClinicalFact) -> bool:
         return diastolic >= threshold
     if cond.op == "bp_diastolic_lt":
         return diastolic < threshold
+    if cond.op == "bp_diastolic_le":
+        return diastolic <= threshold
     return False
 
 
@@ -191,15 +193,37 @@ def _hit(rule: Rule, matched: list[ClinicalFact]) -> RuleHit:
     )
 
 
+def _context_fact(name: str, value: str | float, unit: str | None = None) -> ClinicalFact:
+    return ClinicalFact(
+        entity=name,
+        canonical_entity=name,
+        value=value,
+        unit=unit,
+        assertion_status="present",
+        confidence=1.0,
+        evidence_quote=f"ehr:{name}",
+    )
+
+
 def evaluate(
-    ruleset: Ruleset, initial_facts: list[ClinicalFact]
+    ruleset: Ruleset,
+    initial_facts: list[ClinicalFact],
+    patient_age: int | None = None,
+    patient_sex: str | None = None,
 ) -> tuple[list[RuleHit], list[ClinicalFact]]:
     """Один проход: все derived (по priority), затем все action (по working facts).
 
     Derived-правила тоже попадают в hits: врачу нужен след fever-derived, не только
     fever_present. Hits в ответе отсортированы по priority.
+
+    patient_age / patient_sex добавляются в working как pseudo-facts до derived-правил;
+    в derived_facts они не попадают, но видны в supporting_facts сработавших правил.
     """
     working = list(initial_facts)
+    if patient_age is not None:
+        working.append(_context_fact("patient_age", float(patient_age), "years"))
+    if patient_sex is not None:
+        working.append(_context_fact("patient_sex", patient_sex))
     derived: list[ClinicalFact] = []
     ranked_hits: list[tuple[int, RuleHit]] = []
     rules_sorted = sorted(ruleset.rules, key=lambda rule: rule.priority)

@@ -3,7 +3,8 @@
 Шаги: health, auth, login, gateway /recommend, SSE-стрим, audit (цепочка хэшей),
 audit actor_id, identity (JWT), extraction (stub / llm), SSE streaming generate,
 retrieval (hybrid search), recommend с источниками (нужен выполненный ingest),
-rules DSL (derived facts, BP-операторы, 11 правил).
+rules DSL (derived facts, BP-операторы, 14 правил), patient context (FHIR Patient,
+CRB-65 partial, age-aware retrieval).
 Выход с кодом 1 при первой ошибке.
 
 Запускать из .venv проекта, не из системного Python:
@@ -39,6 +40,7 @@ TEXT = "кашель 3 дня, температура 38.5"
 GATEWAY = "http://127.0.0.1:8000"
 EXTRACTION = "http://127.0.0.1:8001"
 RETRIEVAL = "http://127.0.0.1:8003"
+EHR = "http://127.0.0.1:8005"
 AUDIT = "http://127.0.0.1:8006"
 IDENTITY = "http://127.0.0.1:8008"
 
@@ -437,11 +439,12 @@ def check_rules_cases(token: str | None) -> None:
         assert health_body.get("status") == "ok", health_body
         checks = health_body.get("checks") or {}
         assert checks.get("ruleset_loaded") is True, checks
-        assert checks.get("rules_count") == 11, checks
+        assert checks.get("rules_count") == 14, checks
         listed = client.get("http://127.0.0.1:8002/rules")
         assert listed.status_code == 200, f"GET /rules -> {listed.status_code}: {listed.text[:200]}"
+        assert listed.json().get("ruleset_version") == "0.9.0", listed.json()
         rules = listed.json().get("rules") or []
-        assert len(rules) == 11, f"GET /rules: ожидалось 11 правил, получено {len(rules)}"
+        assert len(rules) == 14, f"GET /rules: ожидалось 14 правил, получено {len(rules)}"
 
         for text, expected_ids, expect_critical in cases:
             r = client.post(
@@ -477,6 +480,71 @@ def check_rules_cases(token: str | None) -> None:
     ok(f"rules cases: {len(cases)} passed")
 
 
+def check_patient_context(token: str | None) -> None:
+    print("=== 14. Patient context (FHIR, CRB-65 partial, age-aware retrieval) ===")
+    child = "00000000-0000-0000-0000-000000000002"
+    elderly = "00000000-0000-0000-0000-000000000003"
+
+    with httpx.Client(timeout=90.0) as client:
+        health = client.get(f"{EHR}/health")
+        assert health.json().get("checks") == {"patients_loaded": True, "count": 3}, health.text
+        for pid, born, gender in [
+            (PATIENT_ID, "1980-01-01", "male"),
+            (child, "2015-01-01", "male"),
+            (elderly, "1950-01-01", "female"),
+        ]:
+            r = client.get(f"{EHR}/patient/{pid}")
+            assert r.status_code == 200, f"patient {pid} -> {r.status_code}: {r.text[:200]}"
+            patient = r.json()
+            assert patient.get("birthDate") == born, f"unexpected birthDate: {patient}"
+            assert patient.get("gender") == gender, f"unexpected gender: {patient}"
+        ok("ehr_connector returns FHIR Patient with birthDate+gender")
+
+        def recommend(pid: str, text: str) -> dict:
+            r = client.post(
+                f"{GATEWAY}/recommend",
+                json={"patient_id": pid, "text": text},
+                headers=_auth_headers(token),
+            )
+            assert r.status_code == 200, f"recommend {pid} '{text}': {r.status_code}"
+            return r.json()
+
+        antibiotics = "pneumonia-antibiotics-info"
+        age = "pneumonia-crb65-age"
+        hypotension = "pneumonia-crb65-hypotension"
+        high = "pneumonia-crb65-high"
+        crb65_cases = [
+            (elderly, "диагноз пневмония", {antibiotics, age}),
+            (PATIENT_ID, "диагноз пневмония", {antibiotics}),
+            (PATIENT_ID, "диагноз пневмония, АД 85/50", {antibiotics, hypotension}),
+            (elderly, "диагноз пневмония, АД 85/50", {antibiotics, age, hypotension, high}),
+        ]
+        for pid, text, expected in crb65_cases:
+            body = recommend(pid, text)
+            hits = body.get("rule_hits") or []
+            got = {hit["rule_id"] for hit in hits if hit["rule_id"].startswith("pneumonia-")}
+            assert got == expected, f"{pid} '{text}': ожидались {expected}, получены {got}"
+            if high in expected:
+                assert hits[0]["rule_id"] == high, f"critical не первый: {hits}"
+            assert isinstance(body.get("patient_age"), int), body.get("patient_age")
+        ok(f"CRB-65 partial: {len(crb65_cases)} cases")
+
+        for pid, is_child in [(child, True), (PATIENT_ID, False)]:
+            body = recommend(pid, "кашель 5 дней у ребёнка 5 лет")
+            sources = body.get("sources") or []
+            pediatric = [s for s in sources if "дет" in s.lower()]
+            adult = [s for s in sources if "взросл" in s.lower()]
+            if is_child:
+                assert body["patient_age"] < 18, body["patient_age"]
+                assert pediatric, f"child patient got no pediatric source: {sources}"
+                assert not adult, f"child patient got adult sources: {adult}"
+            else:
+                assert body["patient_age"] >= 18, body["patient_age"]
+                assert sources, "adult patient: sources пуст"
+                assert not pediatric, f"adult patient got pediatric sources: {pediatric}"
+    ok("age-aware retrieval: child avoids adult sources, adult avoids pediatric sources")
+
+
 def main() -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
@@ -494,6 +562,7 @@ def main() -> int:
         check_retrieval()
         check_recommend_with_rag(token)
         check_rules_cases(token)
+        check_patient_context(token)
     except (AssertionError, httpx.HTTPError) as exc:
         print(f"\nFAILED: {type(exc).__name__}: {exc}")
         return 1

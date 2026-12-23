@@ -30,6 +30,7 @@ def test_invalid_op_is_validation_error() -> None:
         ("bp_systolic_lt", 180),
         ("bp_diastolic_ge", 120),
         ("bp_diastolic_lt", 120),
+        ("bp_diastolic_le", 60),
         ("bp_ge", "180/120"),
     ],
 )
@@ -72,9 +73,9 @@ def test_duplicate_rule_ids_raise_runtime_error(tmp_path: Path) -> None:
 
 def test_load_real_ruleset() -> None:
     ruleset = load_ruleset(str(RULESET_PATH))
-    assert ruleset.ruleset_version == "0.8.4"
-    assert len(ruleset.rules) == 11
-    assert len({rule.id for rule in ruleset.rules}) == 11
+    assert ruleset.ruleset_version == "0.9.0"
+    assert len(ruleset.rules) == 14
+    assert len({rule.id for rule in ruleset.rules}) == 14
     priorities = {rule.id: rule.priority for rule in ruleset.rules}
     assert priorities["hypertensive-crisis"] == 0
     assert priorities["hypertensive-urgency"] == 15

@@ -223,12 +223,12 @@ docker compose run --rm retrieval python scripts/ingest_guidelines.py
   лежит примерно в `0.1–1.0` и похож на cosine, но отражает только ранг.
 - Top-1 сохраняется, если прошёл `min_abs_score`, чтобы валидный запрос не давал пустой результат
   (кроме случая, когда его отсёк `exclude_source_terms`).
-- `exclude_source_terms`: band-aid против детских источников во взрослых запросах. Gateway передаёт
-  `дет`, `ребён`, `ребен`, если в запросе нет `дет`/`ребён`/`ребен`/`новорожд`/`младен`. В фазе
-  7.2/10 заменить на metadata-фильтр `population`. Проверяется только `source`: в `text` подстрока
-  `дет` есть в «будет», «свидетельствует», «противопоказан детям». Ограничения: детский чанк с
-  нейтральным названием источника не отсекается; запрос «мальчик 5 лет» маркеров не содержит и
-  считается взрослым.
+- `exclude_source_terms`: band-aid против источников не той возрастной группы. Gateway выбирает
+  термины по `patient_age` из EHR (см. «Patient context»): младше 18 — `взросл`, иначе (в том числе
+  при неизвестном возрасте) — `дет`, `ребён`, `ребен`. Слова в тексте жалоб на выбор не влияют.
+  В фазе 10 заменить на metadata-фильтр `population`. Проверяется только `source`: в `text`
+  подстрока `дет` есть в «будет», «свидетельствует», «противопоказан детям». Чанк с нейтральным
+  названием источника не отсекается.
 - Как подобрать: смотрите `"event": "retrieval_results"` в логах retrieval (`total_before`,
   `after_threshold`, `after_exclude`, `top_score`, `cutoff`) на 5–10 запросах.
 
@@ -297,10 +297,13 @@ Invoke-RestMethod -Method Post http://127.0.0.1:8003/search -ContentType 'applic
 | `aspirin-reye-info` | info | аспирин | Синтетическая сводка CDSS: Аспирин |
 | `hypertensive-crisis` | critical | SBP ≥ 180 OR DBP ≥ 120, priority 0 | Синтетическая сводка CDSS: Гипертонический криз |
 | `hypertensive-urgency` | warning | (SBP ≥ 160 OR DBP ≥ 100) AND (SBP < 180 AND DBP < 120), priority 15 | Синтетическая сводка CDSS: Гипертония |
+| `pneumonia-crb65-age` | warning | пневмония + `patient_age` ≥ 65, priority 12 | Синтетическая сводка CDSS: Пневмония |
+| `pneumonia-crb65-hypotension` | warning | пневмония + (SBP < 90 OR DBP ≤ 60), priority 12 | Синтетическая сводка CDSS: Пневмония |
+| `pneumonia-crb65-high` | critical | пневмония + `patient_age` ≥ 65 + (SBP < 90 OR DBP ≤ 60), priority 5 | Синтетическая сводка CDSS: Пневмония |
 
-Всего 11 правил, `ruleset_version` 0.8.4.
+Всего 14 правил, `ruleset_version` 0.9.0.
 
-Проверка: `GET http://127.0.0.1:8002/health` (`ruleset_loaded`, `rules_count=11`), `GET http://127.0.0.1:8002/rules`. Если rules-сервис недоступен, `/recommend` отвечает 200 с пустыми `rule_hits`.
+Проверка: `GET http://127.0.0.1:8002/health` (`ruleset_loaded`, `rules_count=14`), `GET http://127.0.0.1:8002/rules`. Если rules-сервис недоступен, `/recommend` отвечает 200 с пустыми `rule_hits`.
 
 ### BP-операторы
 
@@ -310,6 +313,7 @@ Invoke-RestMethod -Method Post http://127.0.0.1:8003/search -ContentType 'applic
 |---|---|---|
 | `bp_systolic_ge` / `bp_systolic_lt` | число, например `180` | систолическое ≥ / < порога |
 | `bp_diastolic_ge` / `bp_diastolic_lt` | число, например `120` | диастолическое ≥ / < порога |
+| `bp_diastolic_le` | число, например `60` | диастолическое ≤ порога |
 | `bp_ge` | строка `"180/120"` | систолическое ≥ 180 **и** диастолическое ≥ 120 |
 
 `hypertensive-crisis` использует `any` (OR) из `bp_systolic_ge` и `bp_diastolic_ge`. `bp_ge` (оба значения) в правилах сейчас не используется и оставлен для других правил.
@@ -321,10 +325,58 @@ Invoke-RestMethod -Method Post http://127.0.0.1:8003/search -ContentType 'applic
 - Multi-BP: условия сопоставляются с фактами независимо. При двух измерениях АД в одном тексте возможно двойное срабатывание `hypertensive-crisis` + `hypertensive-urgency`: пороги warning набираются из разных измерений, а криз по одному измерению не подавляет warning по другому. Нужен same-fact grouping в evaluator — фаза 9.x.
 - `_render_explanation` берёт `{value}` и `{entity}` из `matched[0]` — первого факта, найденного по `all`. Для правил, где триггеры в `any`, а в `all` только ограничители (guards), в текст может попасть значение guard вместо триггера (`hypertensive-urgency` на «АД 120/80, повторно АД 170/95» показывал 120/80). С ruleset 0.8.4 `{value}` из `hypertensive-urgency` убран. Для других правил такого вида решение отложено до фазы 9.x (same-fact grouping или rule-level `render_value_from`). У `hypertensive-crisis` (только `any`) `{value}` — значение факта по первому сработавшему условию.
 - `supporting_facts` и `trace.matched_facts` дедуплицируются по `(entity, canonical_entity, value, unit, assertion_status, evidence_quote)`: факт, прошедший несколько условий, указывается один раз.
-- Многошаговый forward chaining (> 1 прохода) не реализован. Для текущих 11 правил достаточно; при росте — durable_rules/Drools.
-- Полная шкала CRB-65 (возраст, ЧДД, сознание) — фаза 9.
+- Многошаговый forward chaining (> 1 прохода) не реализован. Для текущих 14 правил достаточно; при росте — durable_rules/Drools.
+- Шкала CRB-65 реализована частично (возраст и АД, см. «Patient context»); ЧДД и сознание — фаза 10.
 - Правила опираются на `canonical_entity`, не на SNOMED/LOINC/RxNorm. Терминологический grounding — фаза 10.
 - Отдельного UI-экрана «Правила» нет: hits видны в RecommendPanel в ответе `/recommend` и в SSE `done.hits`.
+
+## Patient context (фаза 9)
+
+- `data/patients.json` — реестр из 3 предопределённых пациентов и `default`. Возраст не хранится,
+  а вычисляется из `birth_date` на текущую дату.
+
+| patient_id (последняя цифра) | birth_date | gender | назначение |
+|---|---|---|---|
+| `…000000000001` | 1980-01-01 | male | взрослый |
+| `…000000000002` | 2015-01-01 | male | ребёнок |
+| `…000000000003` | 1950-01-01 | female | пожилой |
+
+- Неизвестный `patient_id` получает `default` (1980-01-01, `unknown`): ответ 200 и warning
+  `patient_not_found_default`.
+- `ehr_connector` `GET /patient/{id}` возвращает FHIR Patient с `birthDate` и `gender`.
+  Реестр читается при старте (`PATIENTS_PATH`); после правки файла —
+  `docker compose restart ehr_connector`. `/health`: `checks.patients_loaded`, `checks.count`.
+  Если файл не читается, сервис стартует с `status="degraded"` и всем отдаёт встроенный default.
+- Gateway: `node_load_patient` — первый узел графа. Он получает FHIR Patient (таймаут 5 с),
+  считает возраст и передаёт `patient_age`, `patient_sex` в `RuleEvaluationRequest`. FHIR `gender`,
+  отличный от `male`/`female`, превращается в `unknown`.
+- `patient_age` и `patient_sex` есть в `Recommendation`, в SSE-событии `done` и в audit
+  `recommendation_completed`.
+- Evaluator добавляет pseudo-facts `patient_age`, `patient_sex` в working facts. Это не derived
+  facts, и в `Recommendation.facts` их нет. В `supporting_facts` сработавшего правила они видны с
+  `evidence_quote="ehr:patient_age"`.
+- CRB-65 partial: `pneumonia-crb65-age` (возраст ≥ 65, warning), `pneumonia-crb65-hypotension`
+  (SBP < 90 или DBP ≤ 60, warning), `pneumonia-crb65-high` (оба компонента, critical).
+  На «пневмония + возраст + гипотензия» срабатывают все три и `pneumonia-antibiotics-info`.
+- Age-aware retrieval: при `patient_age < 18` отсекаются источники со словом `взросл`, иначе —
+  `дет`/`ребён`/`ребен`.
+
+### Ограничения фазы 9
+
+- CRB-65 частичный: нет confusion и частоты дыхания. CURB-65 (с urea) не реализуется.
+- Возраст берётся только из EHR. Возраст из текста («мальчик 5 лет») не извлекается, поэтому при
+  взрослом или неизвестном `patient_id` пациент считается взрослым. Ограничение 7.x закрыто лишь
+  для пациентов, заведённых в реестре.
+- При недоступности `ehr_connector` возраст `None`: возрастные правила не срабатывают, retrieval
+  работает как для взрослого (в том числе для ребёнка), а ответ задерживается примерно на 5 с.
+- Возрастной фильтр применяется после top-k и порога релевантности. Поэтому ребёнок может не
+  получить детский источник: на «кашель 5 дней» `cough-child-001` стоит 5-м (0.25) и не проходит
+  cutoff 0.40 от взрослого top-1. Источники с нейтральным названием (парацетамол, астма) со
+  взрослыми порогами ребёнку по-прежнему попадают. Нужен metadata-фильтр в самом поиске.
+- `patient_sex` в правилах пока не используется (CRB-65 от пола не зависит).
+- Гипертонический криз (≥ 180 / ≥ 120) от возраста не зависит. Детские нормы АД не учитываются.
+- Multi-BP из фазы 8 не закрыто: компоненты CRB-65 тоже сопоставляются с любым из измерений.
+- Legacy `GET /recommend` не загружает пациента — возрастные правила там не срабатывают.
 
 ## Authentication (phase 6b)
 
@@ -398,7 +450,8 @@ curl http://127.0.0.1:8008/health   # identity
 ```
 
 Ожидаемый ответ: `{"service":"<name>","status":"ok","checks":{},"version":"0.1.0"}`
-(у `retrieval` в `checks` есть `qdrant` и `collection`).
+(у `retrieval` в `checks` есть `qdrant` и `collection`, у `rules` — `ruleset_loaded` и
+`rules_count`, у `ehr_connector` — `patients_loaded` и `count`).
 
 Состояние инфраструктуры: `docker compose ps` (postgres и qdrant должны быть `healthy`).
 
@@ -452,6 +505,8 @@ Docker Desktop на Windows пробрасывает порты только н�
 - v0.6.2 — fix: гипертонический криз = SBP ≥ 180 OR DBP ≥ 120 (в v0.6.1 требовались оба значения).
 - v0.6.3 — fix: `hypertensive-urgency` = (SBP ≥ 160 OR DBP ≥ 100) вне диапазона криза (в v0.6.2 требовались оба значения).
 
+- v0.7 — фаза 9: FHIR Patient из реестра, CRB-65 partial, age-aware retrieval.
+
 ## Структура проекта
 
 - `shared/` — общий код сервисов: настройки (`settings.py`), схемы (`schemas.py`), HTTP-клиент с retry (`clients.py`),
@@ -461,6 +516,7 @@ Docker Desktop на Windows пробрасывает порты только н�
   terminology, ehr_connector, audit, policy, identity.
 - `client/` — десктоп-клиент на PySide6 (`pip install -e ".[client]"`).
 - `data/` — локальные данные; `data/guidelines/` — курируемый корпус для retrieval (в git);
-  `data/rules/` — JSON DSL экспертных правил (в git).
+  `data/rules/` — JSON DSL экспертных правил (в git); `data/patients.json` — тестовый реестр
+  пациентов (в git).
 - `scripts/` — вспомогательные скрипты.
 - `Dockerfile` — единый образ для всех сервисов; `docker-compose.yml` — запуск сервисов, postgres и qdrant.

@@ -1,29 +1,85 @@
+import json
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 
+import structlog
 from fastapi import FastAPI
 from fhir.resources.humanname import HumanName
 from fhir.resources.patient import Patient
 
 from shared.logging import RequestLoggingMiddleware, configure_logging
 from shared.schemas import HealthStatus
+from shared.settings import settings
 
 SERVICE = "ehr_connector"
 
+# Последний рубеж, если реестр не прочитался; штатный default лежит в patients.json.
+_FALLBACK_DEFAULT = {
+    "birth_date": "1980-01-01",
+    "gender": "unknown",
+    "family_name": "Unknown",
+    "given_name": "Patient",
+}
+
 configure_logging(SERVICE)
-app = FastAPI(title="cdss-ehr_connector")
+log = structlog.get_logger()
+
+
+def resolve_patients_path() -> Path:
+    configured = Path(settings.patients_path)
+    if configured.exists():
+        return configured
+    fallback = Path(__file__).resolve().parents[3] / "data" / "patients.json"
+    if fallback.exists():
+        return fallback
+    return configured
+
+
+def load_registry(path: Path) -> tuple[dict[str, dict], dict]:
+    """(patients, default). Ошибка чтения — пустой реестр и встроенный default."""
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        patients = dict(raw["patients"])
+        default = dict(raw.get("default") or _FALLBACK_DEFAULT)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        log.warning("patients_load_failed", path=str(path), error=str(exc)[:500])
+        return {}, dict(_FALLBACK_DEFAULT)
+    log.info("patients_loaded", path=str(path), count=len(patients))
+    return patients, default
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    app.state.patients, app.state.default_patient = load_registry(resolve_patients_path())
+    yield
+
+
+app = FastAPI(title="cdss-ehr_connector", lifespan=lifespan)
 app.add_middleware(RequestLoggingMiddleware, service=SERVICE)
 
 
 @app.get("/health", response_model=HealthStatus)
 async def health() -> HealthStatus:
-    return HealthStatus(service=SERVICE, status="ok", checks={})
+    loaded = bool(app.state.patients)
+    return HealthStatus(
+        service=SERVICE,
+        status="ok" if loaded else "degraded",
+        checks={"patients_loaded": loaded, "count": len(app.state.patients)},
+    )
 
 
 @app.get("/patient/{patient_id}")
 async def get_patient(patient_id: str) -> dict[str, Any]:
-    # Заглушка: валидный FHIR Patient с тестовым именем.
+    record = app.state.patients.get(patient_id.lower())
+    if record is None:
+        log.warning("patient_not_found_default", patient_id=patient_id)
+        record = app.state.default_patient
     patient = Patient(
         id=patient_id,
-        name=[HumanName(family="Test", given=["Patient"])],
+        name=[HumanName(family=record["family_name"], given=[record["given_name"]])],
+        birthDate=record["birth_date"],
+        gender=record["gender"],
     )
     return patient.model_dump(mode="json")

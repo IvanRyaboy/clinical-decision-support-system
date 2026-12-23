@@ -24,6 +24,7 @@ class RuleCondition(BaseModel):
         "bp_systolic_lt",
         "bp_diastolic_ge",
         "bp_diastolic_lt",
+        "bp_diastolic_le",
         # bp_ge = оба >= target; для криза не используется (криз — «или»),
         # оставлен для других правил.
         "bp_ge",

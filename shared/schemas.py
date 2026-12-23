@@ -58,6 +58,9 @@ class RuleHit(BaseModel):
 class RuleEvaluationRequest(BaseModel):
     patient_id: UUID
     facts: list[ClinicalFact]
+    # Контекст из EHR; в evaluator превращается в pseudo-facts.
+    patient_age: int | None = None
+    patient_sex: Literal["male", "female", "unknown"] | None = None
 
 
 class RuleEvaluationResult(BaseModel):
@@ -106,6 +109,9 @@ class Recommendation(BaseModel):
     generated_at: datetime
     usage: dict | None = None
     ruleset_version: str | None = None
+    # None — ehr_connector недоступен или не отдал birthDate/gender.
+    patient_age: int | None = None
+    patient_sex: str | None = None
 
 
 class AuditEventIn(BaseModel):

@@ -26,6 +26,7 @@ class Settings(BaseSettings):
     log_level: str = "INFO"
     ruleset_path: str = "/app/data/rules/rules_v1.json"
     fever_threshold_celsius: float = 38.0
+    patients_path: str = "/app/data/patients.json"
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 

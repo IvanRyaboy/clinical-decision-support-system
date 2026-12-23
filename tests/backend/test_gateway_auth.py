@@ -93,6 +93,15 @@ def mock_upstreams(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
 
+    original_get = httpx.AsyncClient.get
+
+    async def fake_get(self: httpx.AsyncClient, url: Any, *args: Any, **kwargs: Any):
+        if isinstance(getattr(self, "_transport", None), ASGITransport):
+            return await original_get(self, url, *args, **kwargs)
+        return _FakeResponse({"birthDate": "1980-01-01", "gender": "male"})
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", fake_get)
+
 
 def test_get_current_user_accepts_valid_token() -> None:
     token = make_access_token("user-42", "doc@clinic.test")

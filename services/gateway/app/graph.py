@@ -1,7 +1,8 @@
-"""LangGraph-оркестрация рекомендации: extract → rules → retrieve? → generate."""
+"""LangGraph-оркестрация: load_patient → extract → rules → retrieve? → generate."""
 
 import asyncio
 import json
+from datetime import date
 from typing import Any, TypedDict
 from uuid import UUID
 
@@ -54,9 +55,11 @@ _RETRIEVAL_TIMEOUT = 15.0
 # Фаза 7.x. Score — RRF Qdrant (ранговый), поэтому только relative-порог, без абсолютного.
 _MIN_SCORE_RATIO = 0.40
 _MIN_ABS_SCORE = 0.0
-# band-aid, заменить на metadata filter population в фазе 7.2/10
-_PEDIATRIC_MARKERS = ("дет", "ребён", "ребен", "новорожд", "младен")
+# band-aid, заменить на metadata filter population в фазе 10
 _PEDIATRIC_EXCLUDE_TERMS = ("дет", "ребён", "ребен")
+_ADULT_EXCLUDE_TERMS = ("взросл",)
+_ADULT_AGE = 18
+_EHR_TIMEOUT = 5.0
 
 
 class RecommendationState(TypedDict):
@@ -73,6 +76,8 @@ class RecommendationState(TypedDict):
     usage: dict | None
     actor_id: str
     actor_email: str
+    patient_age: int | None
+    patient_sex: str | None
 
 
 def initial_state(
@@ -96,6 +101,8 @@ def initial_state(
         "usage": None,
         "actor_id": actor_id,
         "actor_email": actor_email,
+        "patient_age": None,
+        "patient_sex": None,
     }
 
 
@@ -107,6 +114,51 @@ async def _post_json(url: str, payload: dict[str, Any], timeout: float = 30.0) -
     if not isinstance(data, dict):
         raise ValueError(f"Unexpected response from {url}: {data!r}")
     return data
+
+
+async def _get_json(url: str, timeout: float) -> dict[str, Any]:
+    async with httpx.AsyncClient(timeout=timeout) as client:
+        response = await client.get(url)
+        response.raise_for_status()
+        data = response.json()
+    if not isinstance(data, dict):
+        raise ValueError(f"Unexpected response from {url}: {data!r}")
+    return data
+
+
+def _age_from_birthdate(birth_date_iso: str) -> int | None:
+    """Полных лет на сегодня; None для неполной, некорректной или будущей даты."""
+    try:
+        born = date.fromisoformat(birth_date_iso)
+    except (TypeError, ValueError):
+        return None
+    today = date.today()
+    age = today.year - born.year - ((today.month, today.day) < (born.month, born.day))
+    return age if age >= 0 else None
+
+
+def _sex_from_gender(gender: object) -> str | None:
+    """FHIR gender → patient_sex; 'other' и прочее сводится к 'unknown'."""
+    if not gender:
+        return None
+    return str(gender) if gender in ("male", "female") else "unknown"
+
+
+async def node_load_patient(state: RecommendationState) -> dict[str, Any]:
+    events = [*state.get("events", []), "load_patient"]
+    try:
+        patient = await _get_json(
+            f"{settings.ehr_url}/patient/{state['patient_id']}", timeout=_EHR_TIMEOUT
+        )
+    except (httpx.HTTPError, ValueError) as exc:
+        # EHR — best-effort: без контекста возрастные правила просто не срабатывают.
+        log.warning("patient_load_failed", error=repr(exc)[:300])
+        return {"patient_age": None, "patient_sex": None, "events": events}
+    return {
+        "patient_age": _age_from_birthdate(patient.get("birthDate")),
+        "patient_sex": _sex_from_gender(patient.get("gender")),
+        "events": events,
+    }
 
 
 async def node_extract(state: RecommendationState) -> dict[str, Any]:
@@ -124,7 +176,12 @@ async def node_extract(state: RecommendationState) -> dict[str, Any]:
 
 async def node_evaluate_rules(state: RecommendationState) -> dict[str, Any]:
     facts = [ClinicalFact.model_validate(item) for item in state.get("facts", [])]
-    request = RuleEvaluationRequest(patient_id=state["patient_id"], facts=facts)
+    request = RuleEvaluationRequest(
+        patient_id=state["patient_id"],
+        facts=facts,
+        patient_age=state.get("patient_age"),
+        patient_sex=state.get("patient_sex"),
+    )
     events = [*state.get("events", []), "rules"]
     try:
         payload = await _post_json(
@@ -158,14 +215,13 @@ def build_retrieval_query(state: RecommendationState) -> str:
     return " ".join(part.strip() for part in parts if part.strip())
 
 
-def pediatric_exclude_terms(query: str) -> list[str]:
-    """Для запроса без детских маркеров — термины, по которым отсекаются детские чанки.
+def age_exclude_terms(patient_age: int | None) -> list[str]:
+    """Термины source, по которым отсекаются чанки не той возрастной группы.
 
-    band-aid, заменить на metadata filter population в фазе 7.2/10.
+    Возраст неизвестен — считаем пациента взрослым. Текст жалоб не учитывается.
     """
-    lowered = query.lower()
-    if any(marker in lowered for marker in _PEDIATRIC_MARKERS):
-        return []
+    if patient_age is not None and patient_age < _ADULT_AGE:
+        return list(_ADULT_EXCLUDE_TERMS)
     return list(_PEDIATRIC_EXCLUDE_TERMS)
 
 
@@ -180,7 +236,7 @@ async def node_retrieve(state: RecommendationState) -> dict[str, Any]:
             top_k=_RETRIEVAL_TOP_K,
             min_score_ratio=_MIN_SCORE_RATIO,
             min_abs_score=_MIN_ABS_SCORE,
-            exclude_source_terms=pediatric_exclude_terms(query),
+            exclude_source_terms=age_exclude_terms(state.get("patient_age")),
         )
         payload = await _post_json(
             f"{settings.retrieval_url}/search",
@@ -413,13 +469,15 @@ def route_after_rules(state: RecommendationState) -> str:
 
 def build_graph():
     builder = StateGraph(RecommendationState)
+    builder.add_node("node_load_patient", node_load_patient)
     builder.add_node("node_extract", node_extract)
     builder.add_node("node_evaluate_rules", node_evaluate_rules)
     builder.add_node("node_conditional_retrieve", node_conditional_retrieve)
     builder.add_node("node_retrieve", node_retrieve)
     builder.add_node("node_generate", node_generate)
 
-    builder.add_edge(START, "node_extract")
+    builder.add_edge(START, "node_load_patient")
+    builder.add_edge("node_load_patient", "node_extract")
     builder.add_edge("node_extract", "node_evaluate_rules")
     builder.add_edge("node_evaluate_rules", "node_conditional_retrieve")
     builder.add_conditional_edges(

@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from services.rules.app.dsl import RuleCondition, load_ruleset
+from services.rules.app.dsl import RuleCondition, Ruleset, load_ruleset
 from services.rules.app.evaluator import _match_condition, _parse_bp, evaluate
 from shared.schemas import ClinicalFact
 
@@ -303,8 +303,111 @@ def test_urgency_single_bp_supporting_facts_deduped() -> None:
 
 
 def test_ruleset_version_updated() -> None:
-    assert RULESET.ruleset_version == "0.8.4"
-    assert len(RULESET.rules) == 11
+    assert RULESET.ruleset_version == "0.9.0"
+    assert len(RULESET.rules) == 14
+
+
+def _crb65(age: int | None, *bp: str) -> list:
+    facts = [_fact("pneumonia")] + [_fact("blood_pressure", value=value) for value in bp]
+    hits, _ = evaluate(RULESET, facts, patient_age=age)
+    return hits
+
+
+def test_patient_age_pseudo_fact() -> None:
+    ruleset = Ruleset.model_validate(
+        {
+            "ruleset_version": "test",
+            "rules": [
+                {
+                    "id": "context-derived",
+                    "severity": "info",
+                    "when": {
+                        "all": [
+                            {"fact": "patient_age", "op": "==", "value": 75},
+                            {"fact": "patient_sex", "op": "==", "value": "female"},
+                        ]
+                    },
+                    "emit": {"entity": "elderly_female", "value": True},
+                    "explanation": "x",
+                }
+            ],
+        }
+    )
+    hits, derived = evaluate(ruleset, [], patient_age=75, patient_sex="female")
+    assert _ids(hits) == ["context-derived"]
+    assert [fact.evidence_quote for fact in hits[0].supporting_facts] == [
+        "ehr:patient_age",
+        "ehr:patient_sex",
+    ]
+    assert [fact.canonical_entity for fact in derived] == ["elderly_female"]
+
+
+def test_patient_age_without_pneumonia() -> None:
+    hits, _ = evaluate(RULESET, [], patient_age=75)
+    assert hits == []
+
+
+def test_crb65_age() -> None:
+    hits = _crb65(75)
+    assert _ids(hits) == ["pneumonia-crb65-age", "pneumonia-antibiotics-info"]
+    assert hits[0].severity == "warning"
+    assert "ehr:patient_age" in [fact.evidence_quote for fact in hits[0].supporting_facts]
+
+
+def test_crb65_age_under_65() -> None:
+    assert _ids(_crb65(64)) == ["pneumonia-antibiotics-info"]
+
+
+def test_crb65_age_boundary() -> None:
+    assert "pneumonia-crb65-age" in _ids(_crb65(65))
+
+
+def test_crb65_hypotension() -> None:
+    assert _ids(_crb65(45, "85/50")) == [
+        "pneumonia-crb65-hypotension",
+        "pneumonia-antibiotics-info",
+    ]
+
+
+def test_crb65_high() -> None:
+    hits = _crb65(75, "85/50")
+    assert _ids(hits) == [
+        "pneumonia-crb65-high",
+        "pneumonia-crb65-age",
+        "pneumonia-crb65-hypotension",
+        "pneumonia-antibiotics-info",
+    ]
+    assert hits[0].severity == "critical"
+
+
+@pytest.mark.parametrize(
+    ("bp", "hypotension"),
+    [
+        ("89/70", True),
+        ("90/70", False),
+        ("100/60", True),
+        ("100/55", True),
+        ("100/61", False),
+    ],
+)
+def test_crb65_blood_pressure_boundaries(bp: str, hypotension: bool) -> None:
+    ids = _ids(_crb65(75, bp))
+    assert ("pneumonia-crb65-hypotension" in ids) is hypotension
+    assert ("pneumonia-crb65-high" in ids) is hypotension
+
+
+def test_patient_age_none_graceful() -> None:
+    assert _ids(_crb65(None)) == ["pneumonia-antibiotics-info"]
+
+
+def test_patient_age_not_in_derived_facts() -> None:
+    _, derived = evaluate(
+        RULESET,
+        [_fact("body_temperature", value=38.5)],
+        patient_age=75,
+        patient_sex="male",
+    )
+    assert [fact.canonical_entity for fact in derived] == ["fever_present"]
 
 
 def test_priority_order() -> None:

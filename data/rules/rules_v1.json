@@ -1,5 +1,5 @@
 {
-  "ruleset_version": "0.8.4",
+  "ruleset_version": "0.9.0",
   "created_at": "2025-01-01",
   "description": "Синтетический базовый набор правил CDSS для dev/тестов",
   "rules": [
@@ -156,6 +156,55 @@
       },
       "explanation": "Аспирин противопоказан детям до 15 лет (риск синдрома Рея).",
       "sources": ["Синтетическая сводка CDSS: Аспирин"]
+    },
+    {
+      "id": "pneumonia-crb65-age",
+      "version": "1.0.0",
+      "severity": "warning",
+      "priority": 12,
+      "when": {
+        "all": [
+          {"fact": "pneumonia", "op": "==", "value": null, "assertion_status": "present"},
+          {"fact": "patient_age", "op": ">=", "value": 65, "assertion_status": "present"}
+        ]
+      },
+      "explanation": "Пневмония + возраст ≥ 65 — компонент CRB-65 (≥ 1). Оценить показания к госпитализации по CRB-65 (полный score требует также оценку сознания и ЧДД).",
+      "sources": ["Синтетическая сводка CDSS: Пневмония"]
+    },
+    {
+      "id": "pneumonia-crb65-hypotension",
+      "version": "1.0.0",
+      "severity": "warning",
+      "priority": 12,
+      "when": {
+        "all": [
+          {"fact": "pneumonia", "op": "==", "value": null, "assertion_status": "present"}
+        ],
+        "any": [
+          {"fact": "blood_pressure", "op": "bp_systolic_lt", "value": 90, "assertion_status": "present"},
+          {"fact": "blood_pressure", "op": "bp_diastolic_le", "value": 60, "assertion_status": "present"}
+        ]
+      },
+      "explanation": "Пневмония + гипотензия (САД < 90 или ДАД ≤ 60) — компонент CRB-65 (≥ 1). Оценить показания к госпитализации.",
+      "sources": ["Синтетическая сводка CDSS: Пневмония"]
+    },
+    {
+      "id": "pneumonia-crb65-high",
+      "version": "1.0.0",
+      "severity": "critical",
+      "priority": 5,
+      "when": {
+        "all": [
+          {"fact": "pneumonia", "op": "==", "value": null, "assertion_status": "present"},
+          {"fact": "patient_age", "op": ">=", "value": 65, "assertion_status": "present"}
+        ],
+        "any": [
+          {"fact": "blood_pressure", "op": "bp_systolic_lt", "value": 90, "assertion_status": "present"},
+          {"fact": "blood_pressure", "op": "bp_diastolic_le", "value": 60, "assertion_status": "present"}
+        ]
+      },
+      "explanation": "Пневмония + возраст ≥ 65 + гипотензия (САД < 90 или ДАД ≤ 60) — CRB-65 ≥ 2. Показана госпитализация.",
+      "sources": ["Синтетическая сводка CDSS: Пневмония"]
     }
   ]
 }

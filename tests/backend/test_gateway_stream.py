@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 from collections.abc import AsyncIterator
+from datetime import date
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -13,7 +14,12 @@ import httpx
 import pytest
 from httpx import ASGITransport, AsyncClient
 
-from services.gateway.app.graph import build_retrieval_query, graph, initial_state
+from services.gateway.app.graph import (
+    _age_from_birthdate,
+    build_retrieval_query,
+    graph,
+    initial_state,
+)
 from services.gateway.app.main import app as gateway_app
 from shared.settings import settings
 from tests.conftest import auth_headers
@@ -131,9 +137,22 @@ def _fast_template_sleep(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("services.gateway.app.graph.asyncio.sleep", _no_sleep)
 
 
+def _fhir_patient(birth_date: str, gender: str = "male") -> dict[str, Any]:
+    return {"resourceType": "Patient", "birthDate": birth_date, "gender": gender}
+
+
 @pytest.fixture
 def mock_upstreams(monkeypatch: pytest.MonkeyPatch) -> None:
     original_post = httpx.AsyncClient.post
+    original_get = httpx.AsyncClient.get
+
+    async def fake_get(self: httpx.AsyncClient, url: Any, *args: Any, **kwargs: Any):
+        if isinstance(getattr(self, "_transport", None), ASGITransport):
+            return await original_get(self, url, *args, **kwargs)
+        assert "/patient/" in str(url), f"Unexpected GET in mock: {url}"
+        return _FakeResponse(_fhir_patient("1980-01-01"))
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", fake_get)
 
     async def fake_post(self: httpx.AsyncClient, url: Any, *args: Any, **kwargs: Any):
         url_str = str(url)
@@ -229,36 +248,115 @@ async def test_stream_done_has_sources(
     assert events[-1][1]["sources"] == expected
 
 
-@pytest.mark.parametrize(
-    ("text", "excluded"),
-    [
-        ("лихорадка 38.5 у взрослого", ["дет", "ребён", "ребен"]),
-        ("кашель у ребёнка", []),
-        ("лихорадка у младенца", []),
-    ],
-)
-async def test_retrieve_sends_threshold_and_pediatric_filter(
-    client: AsyncClient, monkeypatch: pytest.MonkeyPatch, text: str, excluded: list[str]
-) -> None:
-    monkeypatch.setattr(settings, "generate_mode", "template")
+PEDIATRIC_EXCLUDED = ["дет", "ребён", "ребен"]
+
+
+def _spy_posts(monkeypatch: pytest.MonkeyPatch) -> dict[str, dict[str, Any]]:
+    """Последнее тело POST по пути: что gateway реально отправил соседям."""
     mocked_post = httpx.AsyncClient.post
-    sent: list[dict[str, Any]] = []
+    sent: dict[str, dict[str, Any]] = {}
 
     async def spy(self: httpx.AsyncClient, url: Any, *args: Any, **kwargs: Any):
-        if "/search" in str(url):
-            sent.append(kwargs["json"])
+        if not isinstance(getattr(self, "_transport", None), ASGITransport):
+            sent[str(url).rsplit("/", 1)[-1]] = kwargs["json"]
         return await mocked_post(self, url, *args, **kwargs)
 
     monkeypatch.setattr(httpx.AsyncClient, "post", spy)
+    return sent
+
+
+def _set_patient(
+    monkeypatch: pytest.MonkeyPatch, response: _FakeResponse | Exception
+) -> None:
+    mocked_get = httpx.AsyncClient.get
+
+    async def fake_get(self: httpx.AsyncClient, url: Any, *args: Any, **kwargs: Any):
+        if "/patient/" not in str(url):
+            return await mocked_get(self, url, *args, **kwargs)
+        if isinstance(response, Exception):
+            raise response
+        return response
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", fake_get)
+
+
+async def _recommend(client: AsyncClient, text: str = "кашель") -> dict[str, Any]:
     response = await client.post(
         "/recommend",
         json={"patient_id": "00000000-0000-0000-0000-000000000001", "text": text},
         headers=auth_headers(),
     )
     assert response.status_code == 200
-    assert sent[0]["min_score_ratio"] == 0.40
-    assert sent[0]["min_abs_score"] == 0.0
-    assert sent[0]["exclude_source_terms"] == excluded
+    return response.json()
+
+
+@pytest.mark.parametrize(
+    ("birth_date", "text", "excluded"),
+    [
+        ("1980-01-01", "лихорадка 38.5 у взрослого", PEDIATRIC_EXCLUDED),
+        # Возраст берётся из EHR, а не из текста жалоб.
+        ("1980-01-01", "кашель у ребёнка", PEDIATRIC_EXCLUDED),
+        (f"{date.today().year - 10}-01-01", "кашель", ["взросл"]),
+    ],
+)
+async def test_retrieve_sends_threshold_and_age_filter(
+    client: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    birth_date: str,
+    text: str,
+    excluded: list[str],
+) -> None:
+    monkeypatch.setattr(settings, "generate_mode", "template")
+    _set_patient(monkeypatch, _FakeResponse(_fhir_patient(birth_date)))
+    sent = _spy_posts(monkeypatch)
+    await _recommend(client, text)
+    assert sent["search"]["min_score_ratio"] == 0.40
+    assert sent["search"]["min_abs_score"] == 0.0
+    assert sent["search"]["exclude_source_terms"] == excluded
+
+
+@pytest.mark.parametrize(("gender", "sex"), [("female", "female"), ("other", "unknown")])
+async def test_patient_context_reaches_rules_and_response(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch, gender: str, sex: str
+) -> None:
+    monkeypatch.setattr(settings, "generate_mode", "template")
+    _set_patient(monkeypatch, _FakeResponse(_fhir_patient("1950-01-01", gender)))
+    sent = _spy_posts(monkeypatch)
+    body = await _recommend(client)
+    age = _age_from_birthdate("1950-01-01")
+    assert (sent["evaluate"]["patient_age"], sent["evaluate"]["patient_sex"]) == (age, sex)
+    assert (body["patient_age"], body["patient_sex"]) == (age, sex)
+    assert sent["event"]["payload"]["patient_age"] == age
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [httpx.ConnectError("ehr is down"), httpx.ReadTimeout("slow"), _FakeResponse({}, 500)],
+)
+async def test_recommend_survives_ehr_failure(
+    client: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: _FakeResponse | Exception,
+) -> None:
+    monkeypatch.setattr(settings, "generate_mode", "template")
+    _set_patient(monkeypatch, failure)
+    sent = _spy_posts(monkeypatch)
+    body = await _recommend(client)
+    assert body["patient_age"] is None
+    assert body["patient_sex"] is None
+    assert body["rule_hits"]
+    assert sent["evaluate"]["patient_age"] is None
+    assert sent["search"]["exclude_source_terms"] == PEDIATRIC_EXCLUDED
+
+
+def test_age_from_birthdate() -> None:
+    today = date.today()
+    # 1 января и 31 декабря: день рождения уже наступил / ещё, возможно, нет.
+    assert _age_from_birthdate(f"{today.year - 30}-01-01") == 30
+    december = 30 if (today.month, today.day) == (12, 31) else 29
+    assert _age_from_birthdate(f"{today.year - 30}-12-31") == december
+    for bad in (None, "", "1980", "n/a", f"{today.year + 1}-01-01"):
+        assert _age_from_birthdate(bad) is None
 
 
 async def test_stream_template_event_order(
@@ -275,6 +373,8 @@ async def test_stream_template_event_order(
     assert "request_id" in done
     assert done["sources"] == [FEVER_SOURCE, COUGH_SOURCE]
     assert f"[{FEVER_SOURCE}]" in summary
+    assert done["patient_age"] == _age_from_birthdate("1980-01-01")
+    assert done["patient_sex"] == "male"
 
     snapshot = await graph.aget_state(
         {"configurable": {"thread_id": "00000000-0000-0000-0000-000000000001"}}

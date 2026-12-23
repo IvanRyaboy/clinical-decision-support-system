@@ -90,6 +90,8 @@ def recommendation_from_state(
         generated_at=datetime.now(timezone.utc),
         usage=usage,
         ruleset_version=state.get("ruleset_version"),
+        patient_age=state.get("patient_age"),
+        patient_sex=state.get("patient_sex"),
     )
 
 
@@ -104,6 +106,8 @@ async def emit_audit(patient_id: str, state: dict[str, Any]) -> None:
         payload={
             "patient_id": patient_id,
             "email": actor_email,
+            "patient_age": state.get("patient_age"),
+            "patient_sex": state.get("patient_sex"),
             "events": list(state.get("events") or []),
             "facts_count": len(state.get("facts") or []),
             "hits_count": len(state.get("rule_hits") or []),
@@ -288,6 +292,8 @@ async def recommend_stream(
                     "usage": recommendation.usage,
                     "sources": recommendation.sources,
                     "hits": list(merged.get("rule_hits") or []),
+                    "patient_age": recommendation.patient_age,
+                    "patient_sex": recommendation.patient_sex,
                 },
             )
         except Exception as exc:
