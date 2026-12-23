@@ -28,6 +28,9 @@ class Settings(BaseSettings):
     fever_threshold_celsius: float = 38.0
     patients_path: str = "/app/data/patients.json"
     ehr_timeout_seconds: float = 2.0
+    # Threshold для fallback расширения на adult при age=None. RRF range [0.1667..1.0];
+    # 0.5 — эмпирический разделитель между релевантным и мусором.
+    retrieval_unknown_age_score_threshold: float = 0.5
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 

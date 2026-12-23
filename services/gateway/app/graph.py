@@ -93,7 +93,7 @@ _MIN_ABS_SCORE = 0.0
 _PEDIATRIC_EXCLUDE_TERMS = ("дет", "ребён", "ребен")
 _ADULT_EXCLUDE_TERMS = ("взросл",)
 _ADULT_AGE = 18
-# Неизвестный возраст: меньше стольких чанков — повторный поиск с добавлением взрослых.
+# Неизвестный возраст: мало чанков или низкий top_score — повторный поиск с adult.
 _MIN_CHUNKS_UNKNOWN_AGE = 2
 _UNKNOWN_AGE_FALLBACK_POPULATION = ("both", "adult")
 # Чанки с этими шкалами в тексте не отдаются детям и пациентам с неизвестным возрастом.
@@ -320,14 +320,14 @@ def age_exclude_text_terms(patient_age: int | None) -> list[str]:
     return []
 
 
-async def _search(
+async def _call_retrieval(
     query: str,
     *,
     include_population: list[str],
     exclude_source_terms: list[str],
     exclude_text_terms: list[str],
-) -> list[dict] | None:
-    """Чанки из retrieval; None — сервис недоступен или ответил некорректно."""
+) -> RetrievalResult | None:
+    """Ответ retrieval; None — сервис недоступен или ответил некорректно."""
     try:
         request = RetrievalRequest(
             query=query,
@@ -343,12 +343,21 @@ async def _search(
             request.model_dump(mode="json"),
             timeout=_RETRIEVAL_TIMEOUT,
         )
-        result = RetrievalResult.model_validate(payload)
+        return RetrievalResult.model_validate(payload)
     except (httpx.HTTPError, ValueError) as exc:
         # Retrieval — best-effort: рекомендация формируется и без источников.
         log.warning("retrieval_failed", error=repr(exc)[:300])
         return None
+
+
+def _chunk_dicts(result: RetrievalResult | None) -> list[dict[str, Any]]:
+    if result is None:
+        return []
     return [chunk.model_dump(mode="json") for chunk in result.chunks]
+
+
+def _top_score(chunks: list[dict[str, Any]]) -> float:
+    return float(chunks[0]["score"]) if chunks else 0.0
 
 
 async def node_retrieve(state: RecommendationState) -> dict[str, Any]:
@@ -357,30 +366,64 @@ async def node_retrieve(state: RecommendationState) -> dict[str, Any]:
         return {}
     age = state.get("patient_age")
     text_terms = age_exclude_text_terms(age)
-    first = await _search(
+    first = await _call_retrieval(
         query,
         include_population=age_include_population(age),
         exclude_source_terms=age_exclude_terms(age),
         exclude_text_terms=text_terms,
     )
-    chunks = first or []
+    chunks = _chunk_dicts(first)
+    top_score_first = _top_score(chunks)
     expanded = False
     notes: list[str] = []
 
-    if age is None and first is not None and len(first) < _MIN_CHUNKS_UNKNOWN_AGE:
-        fallback = list(_UNKNOWN_AGE_FALLBACK_POPULATION)
-        log.info("retrieval_expanding_for_unknown_age", first_attempt=len(first), fallback=fallback)
-        # «взросл» здесь не исключается: иначе источники «… (взрослые)» останутся скрыты.
-        wider = await _search(
-            query,
-            include_population=fallback,
-            exclude_source_terms=list(_PEDIATRIC_EXCLUDE_TERMS),
-            exclude_text_terms=text_terms,
+    # Fallback только при неизвестном возрасте и успешной первой попытке.
+    if age is None and first is not None:
+        should_expand = (
+            len(chunks) < _MIN_CHUNKS_UNKNOWN_AGE
+            or top_score_first < settings.retrieval_unknown_age_score_threshold
         )
-        # Сравнение по составу, а не по количеству: один взрослый чанк может сменить один общий.
-        if {c["chunk_id"] for c in wider or []} - {c["chunk_id"] for c in chunks}:
-            chunks, expanded = wider, True
-            notes.append("age_unknown_expanded_to_adult")
+        if should_expand:
+            fallback = list(_UNKNOWN_AGE_FALLBACK_POPULATION)
+            log.info(
+                "retrieval_expanding_for_unknown_age",
+                first_attempt_count=len(chunks),
+                first_attempt_top_score=round(top_score_first, 3),
+                threshold=settings.retrieval_unknown_age_score_threshold,
+                fallback=fallback,
+            )
+            # «взросл» здесь не исключается: иначе источники «… (взрослые)» останутся скрыты.
+            second = await _call_retrieval(
+                query,
+                include_population=fallback,
+                exclude_source_terms=list(_PEDIATRIC_EXCLUDE_TERMS),
+                exclude_text_terms=text_terms,
+            )
+            chunks2 = _chunk_dicts(second)
+            top_score_second = _top_score(chunks2)
+            first_ids = {c["chunk_id"] for c in chunks}
+            second_ids = {c["chunk_id"] for c in chunks2}
+            has_new_chunks = bool(second_ids - first_ids)
+
+            # Лучший top_score — берём fallback целиком; иначе при новых чанках объединяем.
+            if top_score_second > top_score_first or has_new_chunks:
+                if top_score_second > top_score_first:
+                    chunks = chunks2
+                else:
+                    combined = list(chunks) + [
+                        c for c in chunks2 if c["chunk_id"] not in first_ids
+                    ]
+                    combined.sort(key=lambda c: c["score"], reverse=True)
+                    chunks = combined[:_RETRIEVAL_TOP_K]
+                expanded = True
+                notes.append("age_unknown_expanded_to_adult")
+                log.info(
+                    "retrieval_expanded_result",
+                    final_count=len(chunks),
+                    final_top_score=round(_top_score(chunks), 3),
+                    top_score_second=round(top_score_second, 3),
+                    has_new_chunks=has_new_chunks,
+                )
         if len(chunks) < _MIN_CHUNKS_UNKNOWN_AGE:
             notes.append("age_unknown_few_sources")
 

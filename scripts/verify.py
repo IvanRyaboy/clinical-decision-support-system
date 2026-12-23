@@ -698,6 +698,46 @@ def check_patient_context(token: str | None) -> None:
         assert "Синтетическая сводка CDSS: Парацетамол (взрослые)" not in sources, sources
         ok("child paracetamol chunk available, adult excluded")
 
+        def last_recommendation_payload(patient_id: str) -> dict:
+            events = client.get(f"{AUDIT}/events", params={"limit": 10}).json()
+            return next(
+                e["payload"]
+                for e in events
+                if e["action"] == "recommendation_completed"
+                and e["payload"]["patient_id"] == patient_id
+            )
+
+        # 14.15: неизвестный возраст + гипертонический криз — fallback по низкому score.
+        recommend(unknown, "АД 200/120, головная боль")
+        ids = found_ids(
+            "АД 200/120 гипертонический криз головная боль", ["both", "adult"]
+        )
+        assert "hypertensive-crisis-001" in ids or "htn-crisis-001" in ids, (
+            f"crisis chunk not found with adult fallback: {ids}"
+        )
+        payload = last_recommendation_payload(unknown)
+        assert payload.get("expanded_search") is True, (
+            f"expected expanded_search=True for crisis with unknown age: {payload}"
+        )
+        ok("unknown age + crisis: expanded_search=True, adult crisis chunk retrieved")
+
+        # 14.16: неизвестный возраст + пневмония — fallback.
+        recommend(unknown, "диагноз пневмония, ЧДД 35, АД 85/50")
+        payload = last_recommendation_payload(unknown)
+        assert payload.get("expanded_search") is True, (
+            f"expected expanded_search=True for pneumonia with unknown age: {payload}"
+        )
+        ok("unknown age + pneumonia: expanded_search=True")
+
+        # 14.17: взрослый — score-based fallback не расширяет поиск.
+        recommend(PATIENT_ID, "АД 200/120, головная боль")
+        payload = last_recommendation_payload(PATIENT_ID)
+        assert payload.get("expanded_search") is False, (
+            "adult should not expand_search (fallback_population=None for age>=18): "
+            f"{payload}"
+        )
+        ok("adult: expanded_search=False, no unnecessary expansion")
+
 
 def main() -> int:
     if hasattr(sys.stdout, "reconfigure"):

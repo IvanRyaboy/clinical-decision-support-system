@@ -701,14 +701,32 @@ async def test_guard_flag_does_not_leak_to_next_request(
     assert (await _read_stream(client))[-1][1]["guard_triggered"] is False
 
 
-def _chunk(chunk_id: str) -> dict[str, Any]:
-    return {"chunk_id": chunk_id, "text": "текст", "source": f"Источник {chunk_id}", "score": 0.5}
+def _chunk(chunk_id: str, score: float = 0.5) -> dict[str, Any]:
+    return {
+        "chunk_id": chunk_id,
+        "text": "текст",
+        "source": f"Источник {chunk_id}",
+        "score": score,
+    }
+
+
+_SearchHit = str | tuple[str, float]
+
+
+def _search_chunks(hits: list[_SearchHit]) -> list[dict[str, Any]]:
+    chunks: list[dict[str, Any]] = []
+    for hit in hits:
+        if isinstance(hit, tuple):
+            chunks.append(_chunk(hit[0], hit[1]))
+        else:
+            chunks.append(_chunk(hit))
+    return chunks
 
 
 def _mock_search(
     monkeypatch: pytest.MonkeyPatch,
-    first: list[str],
-    wider: list[str] | Exception,
+    first: list[_SearchHit],
+    wider: list[_SearchHit] | Exception,
     *,
     birth_date: str | None = None,
 ) -> list[dict[str, Any]]:
@@ -722,10 +740,10 @@ def _mock_search(
         if not str(url).endswith("/search"):
             return await mocked_post(self, url, *args, **kwargs)
         requests.append(kwargs["json"])
-        ids = first if len(requests) == 1 else wider
-        if isinstance(ids, Exception):
-            raise ids
-        return _FakeResponse({"chunks": [_chunk(i) for i in ids]})
+        hits = first if len(requests) == 1 else wider
+        if isinstance(hits, Exception):
+            raise hits
+        return _FakeResponse({"chunks": _search_chunks(hits)})
 
     monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
     return requests
@@ -740,7 +758,11 @@ async def test_unknown_age_expanded_search(
     client: AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(settings, "generate_mode", "template")
-    requests = _mock_search(monkeypatch, ["dyspnea"], ["acs-1", "acs-2", "dyspnea"])
+    requests = _mock_search(
+        monkeypatch,
+        [("dyspnea", 0.4)],
+        [("acs-1", 0.8), ("acs-2", 0.6), ("dyspnea", 0.4)],
+    )
     sent = _spy_posts(monkeypatch)
     body = await _recommend(client)
     state = await _snapshot()
@@ -761,8 +783,8 @@ async def test_unknown_age_expanded_search(
     [
         # Один общий чанк сменился одним взрослым — это тоже расширение.
         (
-            ["dyspnea"],
-            ["paracetamol"],
+            [("dyspnea", 0.4)],
+            [("paracetamol", 0.8)],
             ["paracetamol"],
             True,
             ["age_unknown_expanded_to_adult", "age_unknown_few_sources"],
@@ -781,8 +803,8 @@ async def test_unknown_age_expanded_search(
 async def test_unknown_age_fallback_outcomes(
     client: AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
-    first: list[str],
-    wider: list[str] | Exception,
+    first: list[_SearchHit],
+    wider: list[_SearchHit] | Exception,
     retrieved: list[str],
     expanded: bool,
     notes: list[str],
@@ -798,8 +820,9 @@ async def test_unknown_age_fallback_outcomes(
 @pytest.mark.parametrize(
     ("first", "birth_date"),
     [
-        (["a", "b", "c"], None),
-        (["a", "b"], None),
+        # Два и больше чанков с top_score >= 0.5: fallback не нужен.
+        ([("a", 0.9), ("b", 0.7), ("c", 0.6)], None),
+        ([("a", 0.9), ("b", 0.7)], None),
         (["adult-1"], f"{date.today().year - 45}-01-01"),
         ([], f"{date.today().year - 10}-01-01"),
     ],
@@ -807,7 +830,7 @@ async def test_unknown_age_fallback_outcomes(
 async def test_no_expand_when_enough_or_age_known(
     client: AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
-    first: list[str],
+    first: list[_SearchHit],
     birth_date: str | None,
 ) -> None:
     monkeypatch.setattr(settings, "generate_mode", "template")
@@ -825,11 +848,11 @@ async def test_llm_summary_always_carries_age_warning(
 ) -> None:
     """Предупреждение есть ровно один раз, даже если модель его пропустила."""
     _fake_llm(monkeypatch, [llm_text])
-    _mock_search(monkeypatch, [], ["acs-1", "acs-2"])
+    _mock_search(monkeypatch, [], [("acs-1", 0.8), ("acs-2", 0.6)])
     body = await _recommend(client)
     assert body["summary"].count(EXPANDED_SEARCH_WARNING) == 1
 
-    _mock_search(monkeypatch, [], ["acs-1", "acs-2"])
+    _mock_search(monkeypatch, [], [("acs-1", 0.8), ("acs-2", 0.6)])
     events = await _read_stream(client)
     tokens = "".join(str(data.get("text")) for name, data in events if name == "token")
     assert tokens.count(EXPANDED_SEARCH_WARNING) == 1
@@ -849,7 +872,7 @@ async def test_prompt_carries_expanded_search(
         return "Резюме.", None
 
     monkeypatch.setattr("services.gateway.app.graph.complete_chat", fake_complete)
-    _mock_search(monkeypatch, [], ["acs-1"])
+    _mock_search(monkeypatch, [], [("acs-1", 0.8)])
     await _recommend(client)
     prompt = json.loads(seen[0][1]["content"])
     assert prompt["expanded_search"] is True
@@ -857,7 +880,7 @@ async def test_prompt_carries_expanded_search(
     assert "НЕИЗВЕСТНЫЙ ВОЗРАСТ" in seen[0][0]["content"]
 
     # Без расширения фразы в промпте нет: модели нечего скопировать.
-    _mock_search(monkeypatch, ["a", "b"], [])
+    _mock_search(monkeypatch, [("a", 0.9), ("b", 0.7)], [])
     await _recommend(client)
     assert json.loads(seen[1][1]["content"])["expanded_search"] is False
     assert EXPANDED_SEARCH_WARNING not in seen[1][0]["content"]
@@ -867,11 +890,110 @@ async def test_expanded_flag_does_not_leak_to_next_request(
     client: AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(settings, "generate_mode", "template")
-    _mock_search(monkeypatch, [], ["acs-1"])
+    _mock_search(monkeypatch, [], [("acs-1", 0.8)])
     assert (await _read_stream(client))[-1][1]["expanded_search"] is True
-    _mock_search(monkeypatch, ["a", "b"], [])
+    _mock_search(monkeypatch, [("a", 0.9), ("b", 0.7)], [])
     assert (await _read_stream(client))[-1][1]["expanded_search"] is False
     assert (await _snapshot())["population_notes"] == []
+
+
+async def test_score_based_fallback_low_top_score(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(settings, "generate_mode", "template")
+    requests = _mock_search(
+        monkeypatch,
+        [("both-1", 0.2), ("both-2", 0.15)],
+        [("adult-1", 0.8), ("adult-2", 0.6), ("adult-3", 0.4)],
+    )
+    await _recommend(client)
+    state = await _snapshot()
+    assert len(requests) == 2
+    assert state["expanded_search"] is True
+    assert [c["chunk_id"] for c in state["retrieved"]] == ["adult-1", "adult-2", "adult-3"]
+    assert state["retrieved"][0]["score"] == 0.8
+
+
+async def test_score_based_fallback_no_expand_when_high_score(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(settings, "generate_mode", "template")
+    requests = _mock_search(
+        monkeypatch,
+        [("both-1", 0.9), ("both-2", 0.7)],
+        [("must-not-appear", 0.95)],
+    )
+    await _recommend(client)
+    state = await _snapshot()
+    assert len(requests) == 1
+    assert state["expanded_search"] is False
+    assert [c["chunk_id"] for c in state["retrieved"]] == ["both-1", "both-2"]
+
+
+async def test_fallback_len_based_still_works(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(settings, "generate_mode", "template")
+    requests = _mock_search(
+        monkeypatch,
+        [("both-1", 0.8)],
+        [("adult-1", 0.85), ("adult-2", 0.7)],
+    )
+    await _recommend(client)
+    state = await _snapshot()
+    assert len(requests) == 2
+    assert state["expanded_search"] is True
+    assert [c["chunk_id"] for c in state["retrieved"]] == ["adult-1", "adult-2"]
+
+
+async def test_fallback_combined_trigger(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(settings, "generate_mode", "template")
+    requests = _mock_search(
+        monkeypatch,
+        [("both-1", 0.3), ("both-2", 0.25), ("both-3", 0.2)],
+        [("adult-1", 0.75), ("adult-2", 0.55)],
+    )
+    await _recommend(client)
+    state = await _snapshot()
+    assert len(requests) == 2
+    assert state["expanded_search"] is True
+    assert [c["chunk_id"] for c in state["retrieved"]] == ["adult-1", "adult-2"]
+
+
+async def test_fallback_rejected_if_worse(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(settings, "generate_mode", "template")
+    requests = _mock_search(
+        monkeypatch,
+        [("a", 0.4), ("b", 0.3)],
+        [("a", 0.35), ("b", 0.25)],
+    )
+    await _recommend(client)
+    state = await _snapshot()
+    assert len(requests) == 2
+    assert state["expanded_search"] is False
+    assert [c["chunk_id"] for c in state["retrieved"]] == ["a", "b"]
+    assert [c["score"] for c in state["retrieved"]] == [0.4, 0.3]
+
+
+async def test_fallback_accepted_if_new_chunks_even_lower_score(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(settings, "generate_mode", "template")
+    requests = _mock_search(
+        monkeypatch,
+        [("a", 0.4), ("b", 0.3)],
+        [("c", 0.35), ("d", 0.25)],
+    )
+    await _recommend(client)
+    state = await _snapshot()
+    assert len(requests) == 2
+    assert state["expanded_search"] is True
+    assert [c["chunk_id"] for c in state["retrieved"]] == ["a", "c", "b", "d"]
+    assert [c["score"] for c in state["retrieved"]] == [0.4, 0.35, 0.3, 0.25]
 
 
 def _live_gateway_url() -> str:
