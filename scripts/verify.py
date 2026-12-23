@@ -354,9 +354,11 @@ def check_retrieval() -> None:
         assert r.status_code == 200, f"retrieval search -> {r.status_code}: {r.text[:200]}"
         chunks = r.json().get("chunks", [])
     assert chunks, "retrieval вернул 0 чанков на очевидный запрос (ingest выполнен?)"
-    top3 = " ".join(c.get("text", "").lower() for c in chunks[:3])
-    assert "лихорад" in top3, "в top-3 нет чанка про лихорадку"
-    ok(f"retrieval: {len(chunks)} chunks, top source={chunks[0].get('source')}")
+    ped = [c for c in chunks if "дет" in f"{c.get('source', '')} {c.get('text', '')}".lower()]
+    assert not ped, f"pediatric chunk surfaced for adult query: {[c.get('source') for c in ped]}"
+    top1 = f"{chunks[0].get('text', '')} {chunks[0].get('source', '')}".lower()
+    assert "лихорад" in top1, f"top-1 not fever-related: {chunks[0].get('source')}"
+    ok(f"retrieval threshold: {len(chunks)} chunks, top-1 fever, no pediatric")
 
 
 def check_recommend_with_rag(token: str | None) -> None:
@@ -371,6 +373,8 @@ def check_recommend_with_rag(token: str | None) -> None:
         body = r.json()
     sources = body.get("sources") or []
     assert sources, "recommend: sources пуст"
+    ped = [s for s in sources if "дет" in s.lower()]
+    assert not ped, f"pediatric sources in adult recommendation: {ped}"
     summary = str(body.get("summary") or "")
     assert any(source in summary for source in sources) or "источник" in summary.lower(), (
         f"summary не ссылается на источники: {summary[:300]}"

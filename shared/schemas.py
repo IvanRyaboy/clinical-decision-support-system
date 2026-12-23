@@ -65,6 +65,12 @@ class RuleEvaluationResult(BaseModel):
 class RetrievalRequest(BaseModel):
     query: str
     top_k: int = 5
+    # Relative-порог: cutoff = top_score * min_score_ratio.
+    min_score_ratio: float = 0.55
+    # Абсолютный floor; 0.0 — отключён (RRF-score ранговый).
+    min_abs_score: float = 0.0
+    # Чанки с любым из этих терминов в source отбрасываются (text не проверяется).
+    exclude_source_terms: list[str] = []
 
 
 class RetrievalChunk(BaseModel):

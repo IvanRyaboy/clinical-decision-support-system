@@ -4,6 +4,7 @@ from contextlib import asynccontextmanager
 
 import structlog
 from fastapi import FastAPI
+from qdrant_client.models import ScoredPoint
 
 from services.retrieval.app.embeddings import warmup
 from services.retrieval.app.store import COLLECTION, hybrid_search, make_client
@@ -60,6 +61,45 @@ async def health() -> HealthStatus:
     return HealthStatus(service=SERVICE, status=status, checks=checks)
 
 
+def filter_points(points: list[ScoredPoint], req: RetrievalRequest) -> list[ScoredPoint]:
+    """Порог релевантности и исключение по терминам. points отсортированы по убыванию score."""
+    if not points:
+        return []
+    top_score = float(points[0].score)
+    if top_score <= 0:
+        return []
+    cutoff = top_score * req.min_score_ratio
+    if req.min_abs_score > 0:
+        cutoff = max(cutoff, req.min_abs_score)
+    kept = [p for p in points if float(p.score) >= cutoff]
+    # top-1 остаётся (если прошёл abs), чтобы валидный запрос не давал пустой результат.
+    if not kept and (req.min_abs_score == 0 or top_score >= req.min_abs_score):
+        kept = [points[0]]
+    after_threshold = len(kept)
+
+    terms = [t.lower() for t in req.exclude_source_terms if t.strip()]
+    if terms:
+
+        def _hit(point: ScoredPoint) -> bool:
+            # source-only: text содержит «будет», «свидетельствует», «противопоказан детям» —
+            # фильтр по text даёт ложные срабатывания и отрезает клинически релевантные чанки.
+            source = str((point.payload or {}).get("source") or "").lower()
+            return any(term in source for term in terms)
+
+        kept = [p for p in kept if not _hit(p)]
+
+    log.info(
+        "retrieval_results",
+        total_before=len(points),
+        after_threshold=after_threshold,
+        after_exclude=len(kept),
+        top_score=round(top_score, 4),
+        cutoff=round(cutoff, 4),
+        abs_min=req.min_abs_score,
+    )
+    return kept
+
+
 @app.post("/search", response_model=RetrievalResult)
 async def search(req: RetrievalRequest) -> RetrievalResult:
     if not req.query.strip():
@@ -71,7 +111,7 @@ async def search(req: RetrievalRequest) -> RetrievalResult:
         finally:
             await client.close()
         chunks = []
-        for point in points:
+        for point in filter_points(points, req):
             payload = point.payload or {}
             chunks.append(
                 RetrievalChunk(

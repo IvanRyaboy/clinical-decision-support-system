@@ -49,6 +49,12 @@ GENERATE_SYSTEM_PROMPT = (
 _RETRIEVED_TEXT_LIMIT = 500
 _RETRIEVAL_TOP_K = 5
 _RETRIEVAL_TIMEOUT = 15.0
+# Фаза 7.x. Score — RRF Qdrant (ранговый), поэтому только relative-порог, без абсолютного.
+_MIN_SCORE_RATIO = 0.40
+_MIN_ABS_SCORE = 0.0
+# band-aid, заменить на metadata filter population в фазе 7.2/10
+_PEDIATRIC_MARKERS = ("дет", "ребён", "ребен", "новорожд", "младен")
+_PEDIATRIC_EXCLUDE_TERMS = ("дет", "ребён", "ребен")
 
 
 class RecommendationState(TypedDict):
@@ -133,13 +139,30 @@ def build_retrieval_query(state: RecommendationState) -> str:
     return " ".join(part.strip() for part in parts if part.strip())
 
 
+def pediatric_exclude_terms(query: str) -> list[str]:
+    """Для запроса без детских маркеров — термины, по которым отсекаются детские чанки.
+
+    band-aid, заменить на metadata filter population в фазе 7.2/10.
+    """
+    lowered = query.lower()
+    if any(marker in lowered for marker in _PEDIATRIC_MARKERS):
+        return []
+    return list(_PEDIATRIC_EXCLUDE_TERMS)
+
+
 async def node_retrieve(state: RecommendationState) -> dict[str, Any]:
     query = build_retrieval_query(state)
     if not query:
         return {}
     events = [*state.get("events", []), "retrieve"]
     try:
-        request = RetrievalRequest(query=query, top_k=_RETRIEVAL_TOP_K)
+        request = RetrievalRequest(
+            query=query,
+            top_k=_RETRIEVAL_TOP_K,
+            min_score_ratio=_MIN_SCORE_RATIO,
+            min_abs_score=_MIN_ABS_SCORE,
+            exclude_source_terms=pediatric_exclude_terms(query),
+        )
         payload = await _post_json(
             f"{settings.retrieval_url}/search",
             request.model_dump(mode="json"),

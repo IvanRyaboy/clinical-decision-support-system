@@ -20,6 +20,7 @@ from qasync import asyncSlot
 from client.api import CDSSApi
 
 _DEFAULT_PATIENT_ID = "00000000-0000-0000-0000-000000000001"
+_REVIEW_NOTICE = "Требуется проверка врачом."
 
 
 def _format_recommendation(payload: dict[str, Any]) -> str:
@@ -45,15 +46,14 @@ def _format_recommendation(payload: dict[str, Any]) -> str:
         explanation = hit.get("explanation", "")
         lines.append(f"  • {rule_id} ({severity}): {explanation}")
 
-    sources = payload.get("sources") or []
-    if sources:
-        lines.extend(["", "Источники:"])
-        for source in sources:
-            lines.append(f"  • {source}")
-
     if payload.get("requires_review"):
-        lines.extend(["", "Требуется проверка врачом."])
+        lines.extend(["", _REVIEW_NOTICE])
     return "\n".join(lines).strip()
+
+
+def _render_sources(sources: list[str]) -> str:
+    """Текст блока «Источники»; пустая строка — блок не показывается."""
+    return "\n".join(f"• {source}" for source in sources if source)
 
 
 def _format_stream_event(event: str, data: dict[str, Any]) -> str:
@@ -100,6 +100,14 @@ class RecommendPanel(QWidget):
         self.summary_edit.setReadOnly(True)
         layout.addWidget(self.summary_edit)
 
+        self.sources_label = QLabel("Источники")
+        layout.addWidget(self.sources_label)
+        self.sources_edit = QTextEdit()
+        self.sources_edit.setReadOnly(True)
+        self.sources_edit.setMaximumHeight(90)
+        layout.addWidget(self.sources_edit)
+        self._show_sources([])
+
         layout.addWidget(QLabel("Лог стриминга"))
         self.stream_log = QTextEdit()
         self.stream_log.setReadOnly(True)
@@ -120,6 +128,12 @@ class RecommendPanel(QWidget):
     def _inputs(self) -> tuple[str, str]:
         return self.patient_id_edit.text().strip(), self.text_edit.toPlainText().strip()
 
+    def _show_sources(self, sources: list[str]) -> None:
+        text = _render_sources(sources)
+        self.sources_edit.setPlainText(text)
+        self.sources_label.setVisible(bool(text))
+        self.sources_edit.setVisible(bool(text))
+
     async def _run_recommend(self) -> None:
         if self._busy:
             return
@@ -129,9 +143,11 @@ class RecommendPanel(QWidget):
             return
         self._set_busy(True)
         self.summary_edit.setPlainText("Запрос рекомендации...")
+        self._show_sources([])
         try:
             payload = await self.api.recommend(patient_id, text)
             self.summary_edit.setPlainText(_format_recommendation(payload))
+            self._show_sources(payload.get("sources") or [])
         except Exception as exc:
             self.summary_edit.setPlainText(f"Ошибка запроса: {exc}")
         finally:
@@ -146,11 +162,22 @@ class RecommendPanel(QWidget):
             return
         self._set_busy(True)
         self.stream_log.clear()
+        # Иначе под новыми источниками остался бы текст прошлого запроса.
+        self.summary_edit.clear()
+        self._show_sources([])
+        summary = ""
         try:
             async for item in self.api.stream_recommend(patient_id, text):
                 event = str(item.get("event") or "message")
                 data = item.get("data") if isinstance(item.get("data"), dict) else {}
                 self.stream_log.append(_format_stream_event(event, data))
+                if event == "token":
+                    summary += str(data.get("text") or "")
+                    self.summary_edit.setPlainText(summary)
+                elif event == "done":
+                    if data.get("requires_review"):
+                        self.summary_edit.setPlainText(f"{summary.strip()}\n\n{_REVIEW_NOTICE}")
+                    self._show_sources(data.get("sources") or [])
         except Exception as exc:
             self.stream_log.append(f"→ error: {exc}")
         finally:

@@ -186,6 +186,58 @@ def _assert_stream_contract(events: list[tuple[str, dict[str, Any]]]) -> None:
     assert generate_at < token_indexes[0]
     assert names[-1] == "done"
     assert all(i < names.index("done") for i in token_indexes)
+    sources = events[-1][1]["sources"]
+    assert isinstance(sources, list)
+    assert all(isinstance(source, str) and source for source in sources)
+
+
+@pytest.mark.parametrize(
+    ("chunks", "expected"),
+    [([], []), (RETRIEVED_CHUNKS, [FEVER_SOURCE, COUGH_SOURCE])],
+)
+async def test_stream_done_has_sources(
+    client: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    chunks: list[dict[str, Any]],
+    expected: list[str],
+) -> None:
+    monkeypatch.setattr(settings, "generate_mode", "template")
+    monkeypatch.setattr(f"{__name__}.RETRIEVED_CHUNKS", chunks)
+    events = await _read_stream(client)
+    _assert_stream_contract(events)
+    assert events[-1][1]["sources"] == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "excluded"),
+    [
+        ("лихорадка 38.5 у взрослого", ["дет", "ребён", "ребен"]),
+        ("кашель у ребёнка", []),
+        ("лихорадка у младенца", []),
+    ],
+)
+async def test_retrieve_sends_threshold_and_pediatric_filter(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch, text: str, excluded: list[str]
+) -> None:
+    monkeypatch.setattr(settings, "generate_mode", "template")
+    mocked_post = httpx.AsyncClient.post
+    sent: list[dict[str, Any]] = []
+
+    async def spy(self: httpx.AsyncClient, url: Any, *args: Any, **kwargs: Any):
+        if "/search" in str(url):
+            sent.append(kwargs["json"])
+        return await mocked_post(self, url, *args, **kwargs)
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", spy)
+    response = await client.post(
+        "/recommend",
+        json={"patient_id": "00000000-0000-0000-0000-000000000001", "text": text},
+        headers=auth_headers(),
+    )
+    assert response.status_code == 200
+    assert sent[0]["min_score_ratio"] == 0.40
+    assert sent[0]["min_abs_score"] == 0.0
+    assert sent[0]["exclude_source_terms"] == excluded
 
 
 async def test_stream_template_event_order(
