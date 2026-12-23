@@ -442,7 +442,7 @@ def check_rules_cases(token: str | None) -> None:
         assert checks.get("rules_count") == 17, checks
         listed = client.get("http://127.0.0.1:8002/rules")
         assert listed.status_code == 200, f"GET /rules -> {listed.status_code}: {listed.text[:200]}"
-        assert listed.json().get("ruleset_version") == "0.9.1", listed.json()
+        assert listed.json().get("ruleset_version") == "0.9.2", listed.json()
         rules = listed.json().get("rules") or []
         assert len(rules) == 17, f"GET /rules: ожидалось 17 правил, получено {len(rules)}"
 
@@ -527,6 +527,9 @@ def check_patient_context(token: str | None) -> None:
                 {antibiotics, confusion, rr, hypotension, age, score_2},
             ),
             (PATIENT_ID, "диагноз пневмония, ЧДД 32", {antibiotics, rr, score_1}),
+            # CRB-65 только для взрослых; без пневмонии компонентов нет.
+            (child, "диагноз пневмония, ЧДД 35, спутанность сознания, АД 85/50", {antibiotics}),
+            (elderly, "просто кашель", set()),
         ]
         for pid, text, expected in crb65_cases:
             body = recommend(pid, text)
@@ -545,6 +548,8 @@ def check_patient_context(token: str | None) -> None:
                 severity = next(h["severity"] for h in hits if h["rule_id"] == score_1)
                 assert severity == "warning", f"score-1 severity={severity}"
             assert isinstance(body.get("patient_age"), int), body.get("patient_age")
+            if pid == child:
+                assert body["patient_age"] < 18, body["patient_age"]
         ok(f"CRB-65 full: {len(crb65_cases)} cases")
 
         for pid, is_child in [(child, True), (PATIENT_ID, False)]:

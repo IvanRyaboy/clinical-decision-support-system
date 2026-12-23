@@ -302,14 +302,14 @@ Invoke-RestMethod -Method Post http://127.0.0.1:8003/search -ContentType 'applic
 | `aspirin-reye-info` | info | аспирин | Синтетическая сводка CDSS: Аспирин |
 | `hypertensive-crisis` | critical | SBP ≥ 180 OR DBP ≥ 120, priority 0 | Синтетическая сводка CDSS: Гипертонический криз |
 | `hypertensive-urgency` | warning | (SBP ≥ 160 OR DBP ≥ 100) AND (SBP < 180 AND DBP < 120), priority 15 | Синтетическая сводка CDSS: Гипертония |
-| `crb65-confusion` | info | derived: `confusion` → `crb65_confusion`, priority 8 | Синтетическая сводка CDSS: Пневмония |
-| `crb65-rr-high` | info | derived: `respiratory_rate` ≥ 30 → `crb65_rr_high`, priority 8 | Синтетическая сводка CDSS: Пневмония |
-| `crb65-hypotension` | info | derived: SBP < 90 OR DBP ≤ 60 → `crb65_hypotension`, priority 8 | Синтетическая сводка CDSS: Пневмония |
-| `crb65-age-65` | info | derived: `patient_age` ≥ 65 → `crb65_age_65`, priority 8 | Синтетическая сводка CDSS: Пневмония |
-| `pneumonia-crb65-score-1` | warning | пневмония + ровно 1 компонент CRB-65, priority 12 | Синтетическая сводка CDSS: Пневмония |
-| `pneumonia-crb65-score-2-plus` | critical | пневмония + 2 и более компонентов CRB-65, priority 5 | Синтетическая сводка CDSS: Пневмония |
+| `crb65-confusion` | info | derived: пневмония + возраст ≥ 18 + `confusion` → `crb65_confusion`, priority 8 | Синтетическая сводка CDSS: Пневмония |
+| `crb65-rr-high` | info | derived: пневмония + возраст ≥ 18 + `respiratory_rate` ≥ 30 → `crb65_rr_high`, priority 8 | Синтетическая сводка CDSS: Пневмония |
+| `crb65-hypotension` | info | derived: пневмония + возраст ≥ 18 + (SBP < 90 OR DBP ≤ 60) → `crb65_hypotension`, priority 8 | Синтетическая сводка CDSS: Пневмония |
+| `crb65-age-65` | info | derived: пневмония + `patient_age` ≥ 65 → `crb65_age_65`, priority 8 | Синтетическая сводка CDSS: Пневмония |
+| `pneumonia-crb65-score-1` | warning | пневмония + возраст ≥ 18 + ровно 1 компонент CRB-65, priority 12 | Синтетическая сводка CDSS: Пневмония |
+| `pneumonia-crb65-score-2-plus` | critical | пневмония + возраст ≥ 18 + 2 и более компонентов CRB-65, priority 5 | Синтетическая сводка CDSS: Пневмония |
 
-Всего 17 правил, `ruleset_version` 0.9.1.
+Всего 17 правил, `ruleset_version` 0.9.2.
 
 Проверка: `GET http://127.0.0.1:8002/health` (`ruleset_loaded`, `rules_count=17`), `GET http://127.0.0.1:8002/rules`. Если rules-сервис недоступен, `/recommend` отвечает 200 с пустыми `rule_hits`.
 
@@ -347,8 +347,12 @@ Invoke-RestMethod -Method Post http://127.0.0.1:8003/search -ContentType 'applic
   (critical); при 0 оба правила молчат (возможно амбулаторное лечение).
 - Derived facts `crb65_*` есть только в working facts, в `Recommendation.facts` они не попадают;
   видны через `rule_hits[].supporting_facts`.
-- Компонентные правила не требуют пневмонии: info-hit `crb65-age-65` появляется у любого пациента
-  65+, `crb65-hypotension` — при любом низком АД. Их `explanation` могут попасть в retrieval-запрос.
+- **CRB-65 применяется только при `patient_age` ≥ 18.** Дети исключены: нормальные для ребёнка
+  ЧДД ≥ 30 и ДАД ≤ 60 — не тахипноэ и не гипотензия, и для педиатрии шкала не валидирована.
+  Педиатрическая оценка тяжести (PEWS / pediatric CRB) — отдельная фаза 10.x.
+- `patient_age` = None (EHR недоступен) → CRB-65 не применяется. Это осознанный консервативный
+  выбор: лучше потерять интерпретацию, чем дать ребёнку ложный critical.
+- Компоненты `crb65-*` требуют `pneumonia` present: без пневмонии их нет в `rule_hits`.
 - CURB-65 (U — urea) не реализован: мочевина не извлекается; отдельная фаза 10.x.
 
 ### BP-операторы
@@ -436,13 +440,21 @@ Invoke-RestMethod -Method Post http://127.0.0.1:8003/search -ContentType 'applic
 ### Ограничения фазы 10b
 
 - Только CRB-65; CURB-65 (urea) не учитывается.
-- **CRB-65 — шкала для взрослых, но правила не ограничены по возрасту.** У ребёнка нормальные
-  ЧДД ≥ 30 или ДАД ≤ 60 засчитываются как компоненты и могут дать warning или critical. Нужно
-  ограничение по популяции (фаза 10c).
+- Педиатрическая пневмония: из правил пневмонии срабатывает только общий
+  `pneumonia-antibiotics-info`; педиатрические шкалы не реализованы. Текст этого правила и
+  `fever-cough-workup-info` всё ещё предлагает «оценить CRB-65», в том числе для ребёнка.
+- **Ограничение по возрасту действует только на правила, но не на текст `summary`.** Generate не
+  получает `patient_age`, а retrieval отдаёт и ребёнку фрагмент про CRB-65 (название источника
+  нейтральное). Поэтому LLM может сама посчитать CRB-65 и написать «срочная госпитализация» для
+  ребёнка или при недоступном EHR (наблюдалось на пациенте 11 лет).
+- CRB-65 при недоступном EHR не применяется, и `rule_hits` об этом отдельно не сообщают.
+- Возрастная защита не действует, если EHR отдаёт возраст по умолчанию: неизвестный `patient_id`
+  (и любой пациент при нечитаемом `data/patients.json`) получает `default` 1980-01-01 и считается
+  взрослым.
 - `respiratory_rate` извлекается только при явном числе в тексте; «одышка» — это `dyspnea`.
 - `confusion` — бинарный факт; степень нарушения сознания (шкала Глазго) не извлекается.
 - Неизмеренный показатель не отличается от нормального: балл 0 или 1 при отсутствии ЧДД, АД или
-  сведений о сознании — это нижняя оценка. То же при недоступном `ehr_connector` (нет возраста).
+  сведений о сознании — это нижняя оценка.
 
 ## Authentication (phase 6b)
 
@@ -578,6 +590,8 @@ Docker Desktop на Windows пробрасывает порты только н�
   при недоступном EHR ~5 с вместо 7 с.
 - v0.8 — фаза 10b: полный CRB-65 (извлечение ЧДД и спутанности, DSL `count`, 4 derived и 2 score
   правила вместо 3 частичных); 17 правил, ruleset 0.9.1.
+- v0.8.1 — fix: CRB-65 только для взрослых (`patient_age` ≥ 18), компоненты только при пневмонии;
+  тест параллельности проверяет перекрытие интервалов, а не абсолютное время; ruleset 0.9.2.
 
 ## Структура проекта
 

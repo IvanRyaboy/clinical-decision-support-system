@@ -436,13 +436,11 @@ async def test_load_patient_and_extract_run_in_parallel(
 ) -> None:
     monkeypatch.setattr(settings, "generate_mode", "template")
     marks, sent = _delay_upstreams(monkeypatch, load_delay=0.30, extract_delay=0.15)
-    started = time.perf_counter()
     body = await _recommend(client)
-    elapsed = time.perf_counter() - started
+    # Перекрытие интервалов доказывает параллелизм. Абсолютное время не проверяем: в него
+    # входят накладные расходы httpx и хоста (на Windows — секунды).
     assert marks["load_start"] < marks["extract_end"]
     assert marks["extract_start"] < marks["load_end"]
-    # Последовательно было бы ≥ 0.45 с только на EHR+extract.
-    assert elapsed < 0.70
     age = _age_from_birthdate("1950-01-01")
     assert sent["evaluate"]["patient_age"] == age
     assert sent["evaluate"]["patient_sex"] == "female"

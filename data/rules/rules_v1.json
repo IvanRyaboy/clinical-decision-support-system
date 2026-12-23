@@ -1,5 +1,5 @@
 {
-  "ruleset_version": "0.9.1",
+  "ruleset_version": "0.9.2",
   "created_at": "2025-01-01",
   "description": "Синтетический базовый набор правил CDSS для dev/тестов",
   "rules": [
@@ -164,6 +164,8 @@
       "priority": 8,
       "when": {
         "all": [
+          {"fact": "pneumonia", "op": "==", "value": null, "assertion_status": "present"},
+          {"fact": "patient_age", "op": ">=", "value": 18, "assertion_status": "present"},
           {"fact": "confusion", "op": "==", "value": null, "assertion_status": "present"}
         ]
       },
@@ -178,6 +180,8 @@
       "priority": 8,
       "when": {
         "all": [
+          {"fact": "pneumonia", "op": "==", "value": null, "assertion_status": "present"},
+          {"fact": "patient_age", "op": ">=", "value": 18, "assertion_status": "present"},
           {"fact": "respiratory_rate", "op": ">=", "value": 30, "assertion_status": "present"}
         ]
       },
@@ -191,6 +195,10 @@
       "severity": "info",
       "priority": 8,
       "when": {
+        "all": [
+          {"fact": "pneumonia", "op": "==", "value": null, "assertion_status": "present"},
+          {"fact": "patient_age", "op": ">=", "value": 18, "assertion_status": "present"}
+        ],
         "any": [
           {"fact": "blood_pressure", "op": "bp_systolic_lt", "value": 90, "assertion_status": "present"},
           {"fact": "blood_pressure", "op": "bp_diastolic_le", "value": 60, "assertion_status": "present"}
@@ -207,6 +215,7 @@
       "priority": 8,
       "when": {
         "all": [
+          {"fact": "pneumonia", "op": "==", "value": null, "assertion_status": "present"},
           {"fact": "patient_age", "op": ">=", "value": 65, "assertion_status": "present"}
         ]
       },
@@ -221,7 +230,8 @@
       "priority": 12,
       "when": {
         "all": [
-          {"fact": "pneumonia", "op": "==", "value": null, "assertion_status": "present"}
+          {"fact": "pneumonia", "op": "==", "value": null, "assertion_status": "present"},
+          {"fact": "patient_age", "op": ">=", "value": 18, "assertion_status": "present"}
         ],
         "count": {
           "min": 1,
@@ -244,7 +254,8 @@
       "priority": 5,
       "when": {
         "all": [
-          {"fact": "pneumonia", "op": "==", "value": null, "assertion_status": "present"}
+          {"fact": "pneumonia", "op": "==", "value": null, "assertion_status": "present"},
+          {"fact": "patient_age", "op": ">=", "value": 18, "assertion_status": "present"}
         ],
         "count": {
           "min": 2,
