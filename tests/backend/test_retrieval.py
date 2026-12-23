@@ -394,13 +394,57 @@ def test_exclude_all_by_population_returns_empty() -> None:
     assert _kept_scores(points, include_population=["both"]) == []
 
 
+@pytest.mark.usefixtures("fake_dense")
+async def test_population_split_paracetamol(
+    memory_client: AsyncQdrantClient, api: AsyncClient
+) -> None:
+    await store.ensure_collection(memory_client)
+    await store.upsert_chunks(
+        memory_client,
+        [
+            {
+                "id": f"paracetamol-{group}-001",
+                "source": "Парацетамол",
+                "text": "Парацетамол: разовая доза.",
+                "population": group,
+            }
+            for group in ("adult", "child")
+        ],
+    )
+    for group in ("adult", "child"):
+        response = await api.post(
+            "/search",
+            json={
+                "query": "парацетамол",
+                "min_score_ratio": 0.0,
+                "include_population": [group, "both"],
+            },
+        )
+        ids = [chunk["chunk_id"] for chunk in response.json()["chunks"]]
+        assert ids == [f"paracetamol-{group}-001"]
+
+
 def test_corpus_population_tags() -> None:
     tags = {chunk["id"]: chunk.get("population") for chunk in load_chunks(DEFAULT_PATH)}
-    assert len(tags) == 20
+    assert len(tags) == 24
     assert set(tags.values()) == {"child", "adult", "both"}
-    assert tags["cough-child-001"] == "child"
+    assert tags["cough-child-001"] == tags["pneumonia-child-001"] == "child"
     assert tags["pneumonia-hosp-001"] == tags["pneumonia-crb65-001"] == "adult"
     assert tags["aspirin-001"] == "both"
+    for topic in ("paracetamol", "ibuprofen", "asthma"):
+        assert f"{topic}-001" not in tags
+        assert tags[f"{topic}-adult-001"] == "adult"
+        assert tags[f"{topic}-child-001"] == "child"
+
+
+def test_corpus_age_in_source_matches_population() -> None:
+    """exclude_source_terms и population не должны противоречить друг другу."""
+    for chunk in load_chunks(DEFAULT_PATH):
+        source = chunk["source"].lower()
+        if "дет" in source:
+            assert chunk["population"] == "child", chunk["id"]
+        if "взросл" in source:
+            assert chunk["population"] == "adult", chunk["id"]
 
 
 @pytest.mark.parametrize("value", ['"elderly"', "null", '["adult"]'])
@@ -415,7 +459,7 @@ def test_load_chunks_rejects_bad_population(tmp_path: Path, value: str) -> None:
 
 def test_corpus_is_well_formed() -> None:
     chunks = load_chunks(DEFAULT_PATH)
-    assert 15 <= len(chunks) <= 20
+    assert len(chunks) == 24
     for chunk in chunks:
         assert chunk["section"]
         assert 200 <= len(chunk["text"]) <= 500, (chunk["id"], len(chunk["text"]))

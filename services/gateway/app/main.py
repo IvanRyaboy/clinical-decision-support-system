@@ -112,6 +112,8 @@ async def emit_audit(patient_id: str, state: dict[str, Any]) -> None:
             "facts_count": len(state.get("facts") or []),
             "hits_count": len(state.get("rule_hits") or []),
             "usage": state.get("usage"),
+            "expanded_search": state.get("expanded_search", False),
+            "population_notes": state.get("population_notes", []),
             "rule_evaluation": {
                 "ruleset_version": state.get("ruleset_version"),
                 "hit_count": len(state.get("rule_hits") or []),
@@ -305,6 +307,7 @@ async def recommend_stream(
                     "patient_age": recommendation.patient_age,
                     "patient_sex": recommendation.patient_sex,
                     "guard_triggered": bool(merged.get("guard_triggered")),
+                    "expanded_search": bool(merged.get("expanded_search")),
                 },
             )
         except Exception as exc:

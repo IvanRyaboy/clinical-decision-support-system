@@ -18,6 +18,7 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 
 from services.gateway.app.graph import (
+    EXPANDED_SEARCH_WARNING,
     _age_from_birthdate,
     build_retrieval_query,
     graph,
@@ -698,6 +699,179 @@ async def test_guard_flag_does_not_leak_to_next_request(
     assert (await _read_stream(client))[-1][1]["guard_triggered"] is True
     monkeypatch.setattr(settings, "generate_mode", "template")
     assert (await _read_stream(client))[-1][1]["guard_triggered"] is False
+
+
+def _chunk(chunk_id: str) -> dict[str, Any]:
+    return {"chunk_id": chunk_id, "text": "текст", "source": f"Источник {chunk_id}", "score": 0.5}
+
+
+def _mock_search(
+    monkeypatch: pytest.MonkeyPatch,
+    first: list[str],
+    wider: list[str] | Exception,
+    *,
+    birth_date: str | None = None,
+) -> list[dict[str, Any]]:
+    """Разные ответы на первый и расширенный /search; возвращает тела запросов."""
+    patient = _fhir_patient(birth_date) if birth_date else {"resourceType": "Patient"}
+    _set_patient(monkeypatch, _FakeResponse(patient))
+    mocked_post = httpx.AsyncClient.post
+    requests: list[dict[str, Any]] = []
+
+    async def fake_post(self: httpx.AsyncClient, url: Any, *args: Any, **kwargs: Any):
+        if not str(url).endswith("/search"):
+            return await mocked_post(self, url, *args, **kwargs)
+        requests.append(kwargs["json"])
+        ids = first if len(requests) == 1 else wider
+        if isinstance(ids, Exception):
+            raise ids
+        return _FakeResponse({"chunks": [_chunk(i) for i in ids]})
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
+    return requests
+
+
+async def _snapshot() -> dict[str, Any]:
+    config = {"configurable": {"thread_id": "00000000-0000-0000-0000-000000000001"}}
+    return (await graph.aget_state(config)).values
+
+
+async def test_unknown_age_expanded_search(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(settings, "generate_mode", "template")
+    requests = _mock_search(monkeypatch, ["dyspnea"], ["acs-1", "acs-2", "dyspnea"])
+    sent = _spy_posts(monkeypatch)
+    body = await _recommend(client)
+    state = await _snapshot()
+    assert state["expanded_search"] is True
+    assert state["population_notes"] == ["age_unknown_expanded_to_adult"]
+    assert [c["chunk_id"] for c in state["retrieved"]] == ["acs-1", "acs-2", "dyspnea"]
+    assert [r["include_population"] for r in requests] == [["both"], ["both", "adult"]]
+    # Расширенный запрос не должен скрывать «… (взрослые)», но детские и шкалы — по-прежнему.
+    assert requests[1]["exclude_source_terms"] == PEDIATRIC_EXCLUDED
+    assert requests[1]["exclude_text_terms"] == requests[0]["exclude_text_terms"]
+    assert EXPANDED_SEARCH_WARNING in body["summary"]
+    assert sent["event"]["payload"]["expanded_search"] is True
+    assert sent["event"]["payload"]["population_notes"] == ["age_unknown_expanded_to_adult"]
+
+
+@pytest.mark.parametrize(
+    ("first", "wider", "retrieved", "expanded", "notes"),
+    [
+        # Один общий чанк сменился одним взрослым — это тоже расширение.
+        (
+            ["dyspnea"],
+            ["paracetamol"],
+            ["paracetamol"],
+            True,
+            ["age_unknown_expanded_to_adult", "age_unknown_few_sources"],
+        ),
+        (["dyspnea"], ["dyspnea"], ["dyspnea"], False, ["age_unknown_few_sources"]),
+        ([], [], [], False, ["age_unknown_few_sources"]),
+        (
+            ["dyspnea"],
+            httpx.ConnectError("down"),
+            ["dyspnea"],
+            False,
+            ["age_unknown_few_sources"],
+        ),
+    ],
+)
+async def test_unknown_age_fallback_outcomes(
+    client: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    first: list[str],
+    wider: list[str] | Exception,
+    retrieved: list[str],
+    expanded: bool,
+    notes: list[str],
+) -> None:
+    monkeypatch.setattr(settings, "generate_mode", "template")
+    _mock_search(monkeypatch, first, wider)
+    await _recommend(client)
+    state = await _snapshot()
+    assert [c["chunk_id"] for c in state["retrieved"]] == retrieved
+    assert (state["expanded_search"], state["population_notes"]) == (expanded, notes)
+
+
+@pytest.mark.parametrize(
+    ("first", "birth_date"),
+    [
+        (["a", "b", "c"], None),
+        (["a", "b"], None),
+        (["adult-1"], f"{date.today().year - 45}-01-01"),
+        ([], f"{date.today().year - 10}-01-01"),
+    ],
+)
+async def test_no_expand_when_enough_or_age_known(
+    client: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    first: list[str],
+    birth_date: str | None,
+) -> None:
+    monkeypatch.setattr(settings, "generate_mode", "template")
+    requests = _mock_search(monkeypatch, first, ["must-not-appear"], birth_date=birth_date)
+    body = await _recommend(client)
+    state = await _snapshot()
+    assert len(requests) == 1
+    assert (state["expanded_search"], state["population_notes"]) == (False, [])
+    assert EXPANDED_SEARCH_WARNING not in body["summary"]
+
+
+@pytest.mark.parametrize("llm_text", ["Резюме.", f"Резюме. {EXPANDED_SEARCH_WARNING}"])
+async def test_llm_summary_always_carries_age_warning(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch, llm_text: str
+) -> None:
+    """Предупреждение есть ровно один раз, даже если модель его пропустила."""
+    _fake_llm(monkeypatch, [llm_text])
+    _mock_search(monkeypatch, [], ["acs-1", "acs-2"])
+    body = await _recommend(client)
+    assert body["summary"].count(EXPANDED_SEARCH_WARNING) == 1
+
+    _mock_search(monkeypatch, [], ["acs-1", "acs-2"])
+    events = await _read_stream(client)
+    tokens = "".join(str(data.get("text")) for name, data in events if name == "token")
+    assert tokens.count(EXPANDED_SEARCH_WARNING) == 1
+    assert events[-1][1]["expanded_search"] is True
+    assert (await _snapshot())["summary"] == tokens
+
+
+async def test_prompt_carries_expanded_search(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(settings, "generate_mode", "llm")
+    monkeypatch.setattr(settings, "deepseek_api_key", "sk-test-key")
+    seen: list[list[dict]] = []
+
+    async def fake_complete(messages: list[dict], temperature: float = 0.2):
+        seen.append(messages)
+        return "Резюме.", None
+
+    monkeypatch.setattr("services.gateway.app.graph.complete_chat", fake_complete)
+    _mock_search(monkeypatch, [], ["acs-1"])
+    await _recommend(client)
+    prompt = json.loads(seen[0][1]["content"])
+    assert prompt["expanded_search"] is True
+    assert "age_unknown_expanded_to_adult" in prompt["population_notes"]
+    assert "НЕИЗВЕСТНЫЙ ВОЗРАСТ" in seen[0][0]["content"]
+
+    # Без расширения фразы в промпте нет: модели нечего скопировать.
+    _mock_search(monkeypatch, ["a", "b"], [])
+    await _recommend(client)
+    assert json.loads(seen[1][1]["content"])["expanded_search"] is False
+    assert EXPANDED_SEARCH_WARNING not in seen[1][0]["content"]
+
+
+async def test_expanded_flag_does_not_leak_to_next_request(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(settings, "generate_mode", "template")
+    _mock_search(monkeypatch, [], ["acs-1"])
+    assert (await _read_stream(client))[-1][1]["expanded_search"] is True
+    _mock_search(monkeypatch, ["a", "b"], [])
+    assert (await _read_stream(client))[-1][1]["expanded_search"] is False
+    assert (await _snapshot())["population_notes"] == []
 
 
 def _live_gateway_url() -> str:

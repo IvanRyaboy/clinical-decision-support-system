@@ -65,6 +65,24 @@ GENERATE_SYSTEM_PROMPT = (
     "6. В конце summary всегда добавляй «Требует проверки врачом.»"
 )
 
+# Только при expanded_search: увидев фразу в промпте всегда, модель копирует её и без расширения.
+UNKNOWN_AGE_PROMPT = (
+    "\n\n═══ НЕИЗВЕСТНЫЙ ВОЗРАСТ ═══\n"
+    "Если в user-message expanded_search=true:\n"
+    "- Возраст пациента неизвестен, поиск источников расширен на взрослые рекомендации.\n"
+    "- НЕ подавай взрослые критерии как окончательное заключение для пациента.\n"
+    "- Указывай в summary: «Возраст пациента неизвестен; часть источников ориентирована на "
+    "взрослых. Требуется уточнение возраста.»\n"
+    "- Не выводи CRB-65/CURB-65/PEWS и другие возраст-зависимые шкалы (это правило уже есть "
+    "выше)."
+)
+
+# Добавляется кодом, если LLM не привела фразу дословно: предупреждение не зависит от модели.
+EXPANDED_SEARCH_WARNING = (
+    "Возраст пациента неизвестен; часть источников ориентирована на взрослых. "
+    "Требуется уточнение возраста."
+)
+
 _RETRIEVED_TEXT_LIMIT = 500
 _RETRIEVAL_TOP_K = 5
 _RETRIEVAL_TIMEOUT = 15.0
@@ -75,6 +93,9 @@ _MIN_ABS_SCORE = 0.0
 _PEDIATRIC_EXCLUDE_TERMS = ("дет", "ребён", "ребен")
 _ADULT_EXCLUDE_TERMS = ("взросл",)
 _ADULT_AGE = 18
+# Неизвестный возраст: меньше стольких чанков — повторный поиск с добавлением взрослых.
+_MIN_CHUNKS_UNKNOWN_AGE = 2
+_UNKNOWN_AGE_FALLBACK_POPULATION = ("both", "adult")
 # Чанки с этими шкалами в тексте не отдаются детям и пациентам с неизвестным возрастом.
 _ADULT_SCORE_TEXT_TERMS = ("CRB-65", "CRB65", "CURB-65", "CURB65", "PEWS")
 # Post-generation guard: новые шкалы добавлять сюда.
@@ -123,6 +144,9 @@ class RecommendationState(TypedDict):
     patient_age: int | None
     patient_sex: str | None
     guard_triggered: bool
+    # Возраст неизвестен и в retrieved попали взрослые чанки.
+    expanded_search: bool
+    population_notes: list[str]
 
 
 def initial_state(
@@ -150,6 +174,8 @@ def initial_state(
         "patient_sex": None,
         # Сбрасывается на каждый запрос: checkpointer хранит state по patient_id.
         "guard_triggered": False,
+        "expanded_search": False,
+        "population_notes": [],
     }
 
 
@@ -294,20 +320,23 @@ def age_exclude_text_terms(patient_age: int | None) -> list[str]:
     return []
 
 
-async def node_retrieve(state: RecommendationState) -> dict[str, Any]:
-    query = build_retrieval_query(state)
-    if not query:
-        return {}
-    events = [*state.get("events", []), "retrieve"]
+async def _search(
+    query: str,
+    *,
+    include_population: list[str],
+    exclude_source_terms: list[str],
+    exclude_text_terms: list[str],
+) -> list[dict] | None:
+    """Чанки из retrieval; None — сервис недоступен или ответил некорректно."""
     try:
         request = RetrievalRequest(
             query=query,
             top_k=_RETRIEVAL_TOP_K,
             min_score_ratio=_MIN_SCORE_RATIO,
             min_abs_score=_MIN_ABS_SCORE,
-            include_population=age_include_population(state.get("patient_age")),
-            exclude_source_terms=age_exclude_terms(state.get("patient_age")),
-            exclude_text_terms=age_exclude_text_terms(state.get("patient_age")),
+            include_population=include_population,
+            exclude_source_terms=exclude_source_terms,
+            exclude_text_terms=exclude_text_terms,
         )
         payload = await _post_json(
             f"{settings.retrieval_url}/search",
@@ -318,10 +347,48 @@ async def node_retrieve(state: RecommendationState) -> dict[str, Any]:
     except (httpx.HTTPError, ValueError) as exc:
         # Retrieval — best-effort: рекомендация формируется и без источников.
         log.warning("retrieval_failed", error=repr(exc)[:300])
-        return {"retrieved": [], "events": events}
+        return None
+    return [chunk.model_dump(mode="json") for chunk in result.chunks]
+
+
+async def node_retrieve(state: RecommendationState) -> dict[str, Any]:
+    query = build_retrieval_query(state)
+    if not query:
+        return {}
+    age = state.get("patient_age")
+    text_terms = age_exclude_text_terms(age)
+    first = await _search(
+        query,
+        include_population=age_include_population(age),
+        exclude_source_terms=age_exclude_terms(age),
+        exclude_text_terms=text_terms,
+    )
+    chunks = first or []
+    expanded = False
+    notes: list[str] = []
+
+    if age is None and first is not None and len(first) < _MIN_CHUNKS_UNKNOWN_AGE:
+        fallback = list(_UNKNOWN_AGE_FALLBACK_POPULATION)
+        log.info("retrieval_expanding_for_unknown_age", first_attempt=len(first), fallback=fallback)
+        # «взросл» здесь не исключается: иначе источники «… (взрослые)» останутся скрыты.
+        wider = await _search(
+            query,
+            include_population=fallback,
+            exclude_source_terms=list(_PEDIATRIC_EXCLUDE_TERMS),
+            exclude_text_terms=text_terms,
+        )
+        # Сравнение по составу, а не по количеству: один взрослый чанк может сменить один общий.
+        if {c["chunk_id"] for c in wider or []} - {c["chunk_id"] for c in chunks}:
+            chunks, expanded = wider, True
+            notes.append("age_unknown_expanded_to_adult")
+        if len(chunks) < _MIN_CHUNKS_UNKNOWN_AGE:
+            notes.append("age_unknown_few_sources")
+
     return {
-        "retrieved": [chunk.model_dump(mode="json") for chunk in result.chunks],
-        "events": events,
+        "retrieved": chunks,
+        "expanded_search": expanded,
+        "population_notes": notes,
+        "events": [*state.get("events", []), "retrieve"],
     }
 
 
@@ -354,6 +421,8 @@ def template_generate(state: RecommendationState) -> tuple[str, bool]:
         lines += ["", "Источники: " + ", ".join(sources[:5])]
     else:
         lines.append("Источники: нет данных в корпусе.")
+    if state.get("expanded_search"):
+        lines += ["", EXPANDED_SEARCH_WARNING]
     lines += ["", "Требует проверки врачом."]
     return "\n".join(lines), True
 
@@ -386,6 +455,13 @@ def _guard_summary(state: RecommendationState, summary: str) -> str | None:
     log.warning("llm_hallucinated_score", keyword=keyword, summary_preview=summary[:200])
     fallback, _ = template_generate(state)
     return fallback
+
+
+def _missing_age_warning(state: RecommendationState, summary: str) -> str:
+    """Хвост, который нужно дописать к LLM-тексту при расширенном поиске; иначе пустая строка."""
+    if not state.get("expanded_search") or EXPANDED_SEARCH_WARNING in summary:
+        return ""
+    return f"\n\n{EXPANDED_SEARCH_WARNING}"
 
 
 def build_generate_messages(state: RecommendationState) -> list[dict[str, str]]:
@@ -435,9 +511,14 @@ def build_generate_messages(state: RecommendationState) -> list[dict[str, str]]:
         "derived_facts": derived_payload,
         "rule_hits": hits_payload,
         "retrieved": retrieved_payload,
+        "expanded_search": state.get("expanded_search", False),
+        "population_notes": state.get("population_notes", []),
     }
+    system_prompt = GENERATE_SYSTEM_PROMPT
+    if state.get("expanded_search"):
+        system_prompt += UNKNOWN_AGE_PROMPT
     return [
-        {"role": "system", "content": GENERATE_SYSTEM_PROMPT},
+        {"role": "system", "content": system_prompt},
         {
             "role": "user",
             "content": json.dumps(user_payload, ensure_ascii=False, separators=(",", ":")),
@@ -555,6 +636,9 @@ async def node_generate(
         if fallback is not None:
             summary, requires_review, usage = fallback, True, None
             tokens = _split_tokens(fallback)
+        if warning := _missing_age_warning(state, summary):
+            summary += warning
+            tokens.append(warning)
         for token in tokens:
             _emit(writer, {"type": "token", "text": token})
         _emit(writer, {"type": "generate_done", "usage": usage})
@@ -572,6 +656,7 @@ async def node_generate(
     fallback = _guard_summary(state, summary)
     if fallback is not None:
         return _generate_result(state, fallback, True, None, True)
+    summary += _missing_age_warning(state, summary)
     return _generate_result(state, summary, requires_review, usage)
 
 

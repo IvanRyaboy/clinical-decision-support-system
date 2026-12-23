@@ -49,7 +49,10 @@ async def test_bm25_lifts_exact_term(client: AsyncQdrantClient) -> None:
     chunks = load_chunks(DEFAULT_PATH)
     sparse = sparse_embed_texts([chunk["text"] for chunk in chunks])
     # Dense намеренно «ошибается»: ближайший к запросу — не парацетамол, а ибупрофен.
-    dense = {"ibuprofen-001": _vector(1.0, 0.0), "paracetamol-001": _vector(0.9, 0.1)}
+    dense = {
+        "ibuprofen-adult-001": _vector(1.0, 0.0),
+        "paracetamol-adult-001": _vector(0.9, 0.1),
+    }
     await _upsert(
         client,
         [
@@ -60,7 +63,7 @@ async def test_bm25_lifts_exact_term(client: AsyncQdrantClient) -> None:
     points = await store.query_hybrid(
         client, _vector(1.0, 0.0), sparse_embed_query("парацетамол дозировка"), top_k=3
     )
-    assert points[0].payload["chunk_id"] == "paracetamol-001"
+    assert points[0].payload["chunk_id"] == "paracetamol-adult-001"
 
 
 async def test_rrf_differs_from_dense_only(client: AsyncQdrantClient) -> None:

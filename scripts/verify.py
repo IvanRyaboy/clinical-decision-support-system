@@ -646,6 +646,58 @@ def check_patient_context(token: str | None) -> None:
         )
         ok("adult regression: CRB-65 still fires, adult chunks available")
 
+        def found_ids(query: str, population: list[str]) -> list[str]:
+            r = client.post(
+                f"{RETRIEVAL}/search",
+                json={"query": query, "top_k": 5, "include_population": population},
+            )
+            assert r.status_code == 200, f"search -> {r.status_code}: {r.text[:200]}"
+            return [c["chunk_id"] for c in r.json()["chunks"]]
+
+        # 14.11: у ребёнка с пневмонией есть свой источник.
+        ids = found_ids("пневмония у ребёнка кашель лихорадка", ["child", "both"])
+        assert "pneumonia-child-001" in ids, f"pediatric pneumonia chunk not found: {ids}"
+        sources = recommend(child, "диагноз пневмония, кашель, лихорадка")["sources"]
+        assert "Синтетическая сводка CDSS: Пневмония (дети)" in sources, sources
+        ok("pediatric pneumonia chunk available for child")
+
+        # 14.12: неизвестный возраст + боль в груди → расширение на взрослые чанки.
+        unknown = "99999999-9999-9999-9999-999999999999"
+        body = recommend(unknown, "боль в груди с иррадиацией в левую руку, жгучая")
+        assert "Синтетическая сводка CDSS: Острый коронарный синдром" in body["sources"], (
+            f"no ACS source for unknown age: {body['sources']}"
+        )
+        assert "Возраст пациента неизвестен" in body["summary"], body["summary"]
+        events = client.get(f"{AUDIT}/events", params={"limit": 10}).json()
+        payload = next(
+            e["payload"]
+            for e in events
+            if e["action"] == "recommendation_completed" and e["payload"]["patient_id"] == unknown
+        )
+        assert payload.get("expanded_search") is True, payload
+        assert "age_unknown_expanded_to_adult" in payload.get("population_notes", []), payload
+        ok("unknown age: expanded_search=True for ACS query")
+
+        # 14.13: взрослый получает взрослую дозировку.
+        ids = found_ids("парацетамол дозировка", ["adult", "both"])
+        assert "paracetamol-adult-001" in ids, f"adult paracetamol chunk not found: {ids}"
+        assert "paracetamol-child-001" not in ids, f"child paracetamol leaked to adult: {ids}"
+        body = recommend(PATIENT_ID, "принимает парацетамол")
+        assert "часть источников ориентирована на взрослых" not in body["summary"], body["summary"]
+        sources = body["sources"]
+        assert "Синтетическая сводка CDSS: Парацетамол (взрослые)" in sources, sources
+        assert "Синтетическая сводка CDSS: Парацетамол (дети)" not in sources, sources
+        ok("adult paracetamol chunk available, child excluded")
+
+        # 14.14: ребёнок получает детскую дозировку.
+        ids = found_ids("парацетамол дозировка", ["child", "both"])
+        assert "paracetamol-child-001" in ids, f"pediatric paracetamol chunk not found: {ids}"
+        assert "paracetamol-adult-001" not in ids, f"adult paracetamol leaked to child: {ids}"
+        sources = recommend(child, "принимает парацетамол")["sources"]
+        assert "Синтетическая сводка CDSS: Парацетамол (дети)" in sources, sources
+        assert "Синтетическая сводка CDSS: Парацетамол (взрослые)" not in sources, sources
+        ok("child paracetamol chunk available, adult excluded")
+
 
 def main() -> int:
     if hasattr(sys.stdout, "reconfigure"):

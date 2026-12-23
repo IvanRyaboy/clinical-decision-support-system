@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
-from services.gateway.app.graph import _guard_summary, initial_state, template_generate
+from services.gateway.app.graph import (
+    EXPANDED_SEARCH_WARNING,
+    _guard_summary,
+    initial_state,
+    template_generate,
+)
 
 SOURCE = "Синтетическая сводка CDSS: Внебольничная пневмония"
 HITS = [
@@ -46,6 +51,15 @@ def test_template_no_hits() -> None:
 def test_template_no_sources() -> None:
     summary, _ = template_generate(_state(HITS, []))
     assert "Источники: нет данных в корпусе." in summary
+
+
+def test_template_warns_when_search_expanded() -> None:
+    state = _state(HITS, [SOURCE])
+    assert EXPANDED_SEARCH_WARNING not in template_generate(state)[0]
+    state["expanded_search"] = True
+    summary, _ = template_generate(state)
+    assert EXPANDED_SEARCH_WARNING in summary
+    assert summary.endswith("Требует проверки врачом.")
 
 
 def test_guard_fallback_is_informative() -> None:
