@@ -39,10 +39,16 @@ GENERATE_SYSTEM_PROMPT = (
     "Учитывай assertion_status: факты со статусом absent/possible/conditional не подавай "
     "как подтверждённые. Если данных недостаточно — прямо скажи об этом. "
     "Если есть критическое правило — явно укажи необходимость срочного пересмотра врачом. "
+    "Используй ТОЛЬКО переданные источники для ссылок. Если даёшь утверждение по клинической "
+    "рекомендации — укажи source в квадратных скобках после утверждения, дословно как в поле "
+    "source. Не ссылайся на фрагменты, не относящиеся к случаю. Если retrieved пуст — не "
+    "ссылайся на источники и скажи, что рекомендации нет в базе. "
     "В конце добавь фразу «Требует проверки врачом». Не давай дозировки препаратов."
 )
 
-_RETRIEVED_TEXT_LIMIT = 400
+_RETRIEVED_TEXT_LIMIT = 500
+_RETRIEVAL_TOP_K = 5
+_RETRIEVAL_TIMEOUT = 15.0
 
 
 class RecommendationState(TypedDict):
@@ -81,8 +87,8 @@ def initial_state(
     }
 
 
-async def _post_json(url: str, payload: dict[str, Any]) -> dict[str, Any]:
-    async with httpx.AsyncClient(timeout=30.0) as client:
+async def _post_json(url: str, payload: dict[str, Any], timeout: float = 30.0) -> dict[str, Any]:
+    async with httpx.AsyncClient(timeout=timeout) as client:
         response = await client.post(url, json=payload)
         response.raise_for_status()
         data = response.json()
@@ -118,17 +124,41 @@ async def node_evaluate_rules(state: RecommendationState) -> dict[str, Any]:
     }
 
 
+def build_retrieval_query(state: RecommendationState) -> str:
+    """Текст пациента + сущности фактов + объяснения правил. Отрицаемые факты не усиливаем."""
+    facts = [f for f in state.get("facts") or [] if f.get("assertion_status") != "absent"]
+    parts = [state.get("input_text") or ""]
+    parts += [str(fact.get("entity") or "") for fact in facts[:5]]
+    parts += [str(hit.get("explanation") or "") for hit in (state.get("rule_hits") or [])[:2]]
+    return " ".join(part.strip() for part in parts if part.strip())
+
+
 async def node_retrieve(state: RecommendationState) -> dict[str, Any]:
-    request = RetrievalRequest(query=state["input_text"])
-    payload = await _post_json(
-        f"{settings.retrieval_url}/search",
-        request.model_dump(mode="json"),
-    )
-    result = RetrievalResult.model_validate(payload)
+    query = build_retrieval_query(state)
+    if not query:
+        return {}
+    events = [*state.get("events", []), "retrieve"]
+    try:
+        request = RetrievalRequest(query=query, top_k=_RETRIEVAL_TOP_K)
+        payload = await _post_json(
+            f"{settings.retrieval_url}/search",
+            request.model_dump(mode="json"),
+            timeout=_RETRIEVAL_TIMEOUT,
+        )
+        result = RetrievalResult.model_validate(payload)
+    except (httpx.HTTPError, ValueError) as exc:
+        # Retrieval — best-effort: рекомендация формируется и без источников.
+        log.warning("retrieval_failed", error=repr(exc)[:300])
+        return {"retrieved": [], "events": events}
     return {
         "retrieved": [chunk.model_dump(mode="json") for chunk in result.chunks],
-        "events": [*state.get("events", []), "retrieve"],
+        "events": events,
     }
+
+
+def unique_sources(retrieved: list[dict]) -> list[str]:
+    """Источники без повторов, в порядке релевантности."""
+    return list(dict.fromkeys(str(c["source"]) for c in retrieved if c.get("source")))
 
 
 def template_generate(state: RecommendationState) -> tuple[str, bool]:
@@ -145,6 +175,9 @@ def template_generate(state: RecommendationState) -> tuple[str, bool]:
     if hits:
         listed = ", ".join(f"{hit.get('rule_id')} ({hit.get('severity')})" for hit in hits)
         summary = f"{summary} Правила: {listed}."
+    if retrieved:
+        cited = " ".join(f"[{source}]" for source in unique_sources(retrieved))
+        summary = f"{summary} Источники: {cited}."
     requires_review = _deterministic_requires_review(facts, hits)
     return summary, requires_review
 
@@ -179,6 +212,7 @@ def build_generate_messages(state: RecommendationState) -> list[dict[str, str]]:
         retrieved_payload.append(
             {
                 "source": chunk.get("source"),
+                "section": chunk.get("section"),
                 "text": text[:_RETRIEVED_TEXT_LIMIT],
             }
         )

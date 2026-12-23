@@ -23,7 +23,10 @@ dependencies = [
     "structlog>=24.4",
     "python-jose[cryptography]>=3.3",
     "passlib[argon2]>=1.7",
-    "qdrant-client>=1.12",
+    # extra fastembed — sparse BM25 (Qdrant/bm25) для гибридного поиска.
+    "qdrant-client[fastembed]>=1.12",
+    # Нужен только retrieval, но образ общий на все сервисы. torch (CPU) ставится в Dockerfile.
+    "sentence-transformers>=3.2",
     "fhir.resources>=8.0",
     "langgraph>=0.2.40",
     "langchain>=0.3.5",

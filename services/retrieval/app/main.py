@@ -1,22 +1,91 @@
+import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
+import structlog
 from fastapi import FastAPI
 
+from services.retrieval.app.embeddings import warmup
+from services.retrieval.app.store import COLLECTION, hybrid_search, make_client
 from shared.logging import RequestLoggingMiddleware, configure_logging
-from shared.schemas import HealthStatus, RetrievalRequest, RetrievalResult
+from shared.schemas import HealthStatus, RetrievalChunk, RetrievalRequest, RetrievalResult
 
 SERVICE = "retrieval"
 
+
+async def _warmup_models() -> None:
+    """Фоновая загрузка моделей, чтобы первый /search не упирался в таймаут gateway."""
+    try:
+        await asyncio.to_thread(warmup)
+        log.info("models_loaded")
+    except Exception as exc:
+        log.warning("models_warmup_failed", error=str(exc)[:300])
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    task = asyncio.create_task(_warmup_models())
+    try:
+        yield
+    finally:
+        task.cancel()
+
+
 configure_logging(SERVICE)
-app = FastAPI(title="cdss-retrieval")
+app = FastAPI(title="cdss-retrieval", lifespan=lifespan)
 app.add_middleware(RequestLoggingMiddleware, service=SERVICE)
+log = structlog.get_logger()
 
 
 @app.get("/health", response_model=HealthStatus)
 async def health() -> HealthStatus:
-    # Qdrant намеренно не проверяется: без загруженных данных сервис не должен падать.
-    return HealthStatus(service=SERVICE, status="ok", checks={})
+    # Нет коллекции — это нормально до ingest; degraded только при недоступном Qdrant.
+    checks = {"qdrant": False, "collection": False}
+    try:
+        client = make_client()
+        try:
+            checks["collection"] = await client.collection_exists(COLLECTION)
+            checks["qdrant"] = True
+        finally:
+            await client.close()
+    except Exception as exc:
+        log.warning("qdrant_unreachable", error=repr(exc)[:300])
+    status = "ok" if checks["qdrant"] else "degraded"
+    return HealthStatus(service=SERVICE, status=status, checks=checks)
 
 
 @app.post("/search", response_model=RetrievalResult)
-async def search(body: RetrievalRequest) -> RetrievalResult:
-    # Заглушка: подключение к Qdrant — на следующих фазах.
-    return RetrievalResult(chunks=[])
+async def search(req: RetrievalRequest) -> RetrievalResult:
+    if not req.query.strip():
+        return RetrievalResult(chunks=[])
+    try:
+        client = make_client()
+        try:
+            points = await hybrid_search(client, req.query, req.top_k)
+        finally:
+            await client.close()
+        chunks = []
+        for point in points:
+            payload = point.payload or {}
+            chunks.append(
+                RetrievalChunk(
+                    chunk_id=str(payload.get("chunk_id", point.id)),
+                    text=payload.get("text", ""),
+                    source=payload.get("source", ""),
+                    section=payload.get("section"),
+                    score=float(point.score),
+                )
+            )
+    except Exception as exc:
+        # Retrieval — best-effort: gateway получает пустой результат, а не 500.
+        log.warning("retrieval_failed", error=repr(exc)[:300])
+        return RetrievalResult(chunks=[])
+
+    # Тексты чанков не логируем.
+    log.info(
+        "retrieval_done",
+        chunks=[
+            {"chunk_id": c.chunk_id, "source": c.source, "score": round(c.score, 4)} for c in chunks
+        ],
+    )
+    return RetrievalResult(chunks=chunks)

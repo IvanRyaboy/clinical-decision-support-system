@@ -71,6 +71,7 @@ class RetrievalChunk(BaseModel):
     chunk_id: str
     text: str
     source: str
+    section: str | None = None
     score: float
 
 

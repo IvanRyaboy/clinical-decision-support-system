@@ -5,7 +5,7 @@
 модели.
 Качество промпта ловит integration_llm-вариант (реальный DeepSeek, нужен ключ):
 
-    pytest -m integration_llm tests/test_extraction_quality.py
+    pytest -m integration_llm tests/backend/test_extraction_quality.py
 """
 
 import json
@@ -21,7 +21,7 @@ from services.extraction.app.agent import SYSTEM_PROMPT, FactList, extract_facts
 from services.extraction.app.canonical import CANONICAL_MAP, apply_canonicalization
 from shared.settings import settings
 
-FIXTURE = Path(__file__).parent / "fixtures" / "extraction_cases.jsonl"
+FIXTURE = Path(__file__).resolve().parent.parent / "fixtures" / "extraction_cases.jsonl"
 CASES: list[dict[str, Any]] = [
     json.loads(line) for line in FIXTURE.read_text(encoding="utf-8").splitlines() if line.strip()
 ]

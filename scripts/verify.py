@@ -1,7 +1,8 @@
 """Сквозная проверка поднятого стека (docker compose up): python scripts/verify.py
 
 Шаги: health, auth, login, gateway /recommend, SSE-стрим, audit (цепочка хэшей),
-audit actor_id, identity (JWT), extraction (stub / llm), SSE streaming generate.
+audit actor_id, identity (JWT), extraction (stub / llm), SSE streaming generate,
+retrieval (hybrid search), recommend с источниками (нужен выполненный ingest).
 Выход с кодом 1 при первой ошибке.
 """
 
@@ -21,6 +22,7 @@ TEXT = "кашель 3 дня, температура 38.5"
 
 GATEWAY = "http://127.0.0.1:8000"
 EXTRACTION = "http://127.0.0.1:8001"
+RETRIEVAL = "http://127.0.0.1:8003"
 AUDIT = "http://127.0.0.1:8006"
 IDENTITY = "http://127.0.0.1:8008"
 
@@ -338,6 +340,44 @@ def check_streaming(token: str | None) -> None:
     ok(f"sse: step generate before token, {len(token_indexes)} tokens, done")
 
 
+def check_retrieval() -> None:
+    print("=== 11. Retrieval (hybrid search) ===")
+    with httpx.Client(timeout=15.0) as client:
+        r = client.get(f"{RETRIEVAL}/health")
+        assert r.status_code == 200, f"retrieval health -> {r.status_code}"
+        assert r.json().get("checks", {}).get("collection"), (
+            "нет коллекции guidelines — запустите scripts/ingest_guidelines.py"
+        )
+        r = client.post(
+            f"{RETRIEVAL}/search", json={"query": "лихорадка 38.5 у взрослого", "top_k": 5}
+        )
+        assert r.status_code == 200, f"retrieval search -> {r.status_code}: {r.text[:200]}"
+        chunks = r.json().get("chunks", [])
+    assert chunks, "retrieval вернул 0 чанков на очевидный запрос (ingest выполнен?)"
+    top3 = " ".join(c.get("text", "").lower() for c in chunks[:3])
+    assert "лихорад" in top3, "в top-3 нет чанка про лихорадку"
+    ok(f"retrieval: {len(chunks)} chunks, top source={chunks[0].get('source')}")
+
+
+def check_recommend_with_rag(token: str | None) -> None:
+    print("=== 12. Recommend with RAG ===")
+    with httpx.Client(timeout=90.0) as client:
+        r = client.post(
+            f"{GATEWAY}/recommend",
+            json={"patient_id": PATIENT_ID, "text": "лихорадка 38.5, кашель 3 дня"},
+            headers=_auth_headers(token),
+        )
+        assert r.status_code == 200, f"recommend -> {r.status_code}: {r.text[:200]}"
+        body = r.json()
+    sources = body.get("sources") or []
+    assert sources, "recommend: sources пуст"
+    summary = str(body.get("summary") or "")
+    assert any(source in summary for source in sources) or "источник" in summary.lower(), (
+        f"summary не ссылается на источники: {summary[:300]}"
+    )
+    ok(f"recommend with rag: sources={len(sources)}")
+
+
 def main() -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
@@ -352,6 +392,8 @@ def main() -> int:
         check_identity()
         check_extraction_modes()
         check_streaming(token)
+        check_retrieval()
+        check_recommend_with_rag(token)
     except (AssertionError, httpx.HTTPError) as exc:
         print(f"\nFAILED: {type(exc).__name__}: {exc}")
         return 1

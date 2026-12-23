@@ -12,7 +12,7 @@ from pydantic import BaseModel
 from sse_starlette.sse import EventSourceResponse
 
 from services.gateway.app.auth_dep import get_current_user
-from services.gateway.app.graph import graph, initial_state
+from services.gateway.app.graph import graph, initial_state, unique_sources
 from shared.clients import make_client
 from shared.logging import RequestLoggingMiddleware, configure_logging
 from shared.schemas import (
@@ -76,8 +76,7 @@ def _thread_config(patient_id: str | UUID, *, emit_tokens: bool = False) -> dict
 def recommendation_from_state(
     state: dict[str, Any], request_id: UUID | None = None
 ) -> Recommendation:
-    retrieved = state.get("retrieved") or []
-    sources = [str(chunk.get("source", "")) for chunk in retrieved if chunk.get("source")]
+    sources = unique_sources(state.get("retrieved") or [])
     usage = state.get("usage")
     if usage is not None and not isinstance(usage, dict):
         usage = None
@@ -273,6 +272,7 @@ async def recommend_stream(
                     "request_id": str(recommendation.request_id),
                     "requires_review": recommendation.requires_review,
                     "usage": recommendation.usage,
+                    "sources": recommendation.sources,
                 },
             )
         except Exception as exc:

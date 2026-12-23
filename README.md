@@ -175,6 +175,76 @@ Gateway собирает рекомендацию узлом `node_generate`. Р
   ключ DeepSeek. Проверка: `curl $LLM_BASE_URL/models -H "Authorization: Bearer $DEEPSEEK_API_KEY"`.
 - В логах gateway нет API-ключа и заголовка `Authorization`.
 
+## RAG retrieval (phase 7)
+
+`retrieval` (`:8003`) ищет клинические фрагменты в Qdrant, gateway передаёт их в generate и
+заполняет `Recommendation.sources`.
+
+### Корпус и ingest
+
+Корпус — `data/guidelines/synthetic_v1.jsonl` (18 чанков по 200–500 символов), лежит в git.
+Поля: `id`, `source`, `section`, `text`.
+
+```bash
+docker compose build                 # после обновления кода фазы 7: новые зависимости
+docker compose up -d
+docker compose run --rm retrieval python scripts/ingest_guidelines.py
+# Ingested 18 chunks into guidelines, dim=384
+```
+
+`data/` и `scripts/` уже смонтированы в контейнеры, дополнительный `-v` не нужен.
+
+Чтобы добавить знание — допишите строку с новым `id` и перезапустите ingest. Повторный запуск
+не создаёт дублей (point id — UUID, выведенный из `id` чанка). Удалённые из файла чанки остаются
+в Qdrant, пока не выполнить `... ingest_guidelines.py --recreate`.
+
+### Поиск
+
+- **Dense:** `sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2`, dim 384, cosine.
+- **Sparse:** fastembed BM25 `Qdrant/bm25` с русским стеммингом; IDF считает Qdrant.
+- **Fusion:** RRF (Qdrant Query API). `score` — ранговый, это не вероятность и не степень
+  релевантности.
+- **Reranker** в фазе 7 не используется; планируется в 7.x, если качества top-5 не хватит.
+- Модели кэшируются в томе `hf_cache`. Первый старт retrieval скачивает их (нужен интернет);
+  до конца загрузки (`"event": "models_loaded"` в логах) поиск может не уложиться в таймаут
+  gateway, и ответ придёт без источников.
+- `torch` ставится в образ в CPU-сборке (см. `Dockerfile`).
+
+### Pipeline
+
+`input_text` + `entity` фактов (кроме `absent`, до 5) + `explanation` правил (до 2) → query →
+top-5 чанков → в промпт generate как JSON (`source`, `section`, `text` до 500 символов) →
+уникальные `source` в `Recommendation.sources` (и в SSE-событии `done`).
+
+Retrieval — best-effort: если Qdrant или сервис недоступен, `/recommend` отвечает 200 с
+`sources=[]`, в логах `"event": "retrieval_failed"`. Узел retrieve вызывается, только если есть
+факты или сработавшие правила.
+
+`/health`: `checks.qdrant=false` → `status="degraded"`; `checks.collection=false` до ingest —
+это нормально.
+
+### Ограничения
+
+- **Корпус синтетический и не заменяет клинические рекомендации** — поэтому источники названы
+  «Синтетическая сводка CDSS». Для prod нужно курирование реальных руководств (Минздрав,
+  UpToDate, NICE) с указанием версии и даты, с учётом лицензий.
+- Порога релевантности нет: возвращаются все top-5, и `sources` может содержать темы, не
+  относящиеся к случаю. Это список найденного, а не список процитированного.
+
+### Как проверить
+
+```bash
+curl -X POST http://localhost:8003/search -H 'Content-Type: application/json' \
+  -d '{"query":"лихорадка 38.5","top_k":5}'
+```
+
+В PowerShell кириллицу в аргументах `curl.exe` легко испортить; надёжнее:
+
+```powershell
+$body = [Text.Encoding]::UTF8.GetBytes('{"query":"лихорадка 38.5","top_k":5}')
+Invoke-RestMethod -Method Post http://localhost:8003/search -ContentType 'application/json' -Body $body
+```
+
 ## Authentication (phase 6b)
 
 `POST /recommend` и `GET /recommend/stream` (а также legacy `GET /recommend`) требуют JWT.
@@ -246,20 +316,38 @@ curl http://localhost:8007/health   # policy
 curl http://localhost:8008/health   # identity
 ```
 
-Ожидаемый ответ: `{"service":"<name>","status":"ok","checks":{},"version":"0.1.0"}`.
+Ожидаемый ответ: `{"service":"<name>","status":"ok","checks":{},"version":"0.1.0"}`
+(у `retrieval` в `checks` есть `qdrant` и `collection`).
 
 Состояние инфраструктуры: `docker compose ps` (postgres и qdrant должны быть `healthy`).
 
 Сквозная проверка всего стека (нужен запущенный `docker compose up`): `python scripts/verify.py`.
 При `AUTH_REQUIRED=true` скрипт проверяет 401 без токена, логинится и убеждается, что audit пишет `actor_id` пользователя.
 
-### Тесты
+### Как запускать тесты
+
+Backend-тесты живут в `tests/backend/`, клиентские — в `tests/client/`. Образ gateway ставит `[dev]` (pytest), каталог `tests/` монтируется в контейнер.
+
+В контейнере (backend, без сети к LLM):
 
 ```bash
-pytest                       # без сети; реальные вызовы LLM отключены
-pytest -m integration_llm    # опционально: реальный DeepSeek (нужен DEEPSEEK_API_KEY)
-pytest tests/test_llm_stream_parse.py tests/test_gateway_stream.py -v  # generate/SSE без LLM
+docker compose run --rm gateway pytest tests/backend/ -v
 ```
+
+На хосте (клиент, без GUI):
+
+```bash
+source .venv/bin/activate  # или .venv\Scripts\activate на Windows
+pytest tests/client/ -v
+```
+
+Integration LLM (реальный DeepSeek, нужен `DEEPSEEK_API_KEY`):
+
+```bash
+docker compose run --rm gateway pytest tests/backend/ -m integration_llm -v
+```
+
+По умолчанию маркер `integration_llm` отключён (`addopts` в `pyproject.toml`).
 
 ## Структура проекта
 
@@ -269,6 +357,6 @@ pytest tests/test_llm_stream_parse.py tests/test_gateway_stream.py -v  # generat
 - `services/` — микросервисы (FastAPI), по одному на папку: gateway, extraction, rules, retrieval,
   terminology, ehr_connector, audit, policy, identity.
 - `client/` — десктоп-клиент на PySide6 (`pip install -e ".[client]"`).
-- `data/` — локальные данные.
+- `data/` — локальные данные; `data/guidelines/` — курируемый корпус для retrieval (в git).
 - `scripts/` — вспомогательные скрипты.
 - `Dockerfile` — единый образ для всех сервисов; `docker-compose.yml` — запуск сервисов, postgres и qdrant.

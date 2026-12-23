@@ -5,6 +5,9 @@ x-service-base: &service-base
     - ./shared:/app/shared
     - ./migrations:/app/migrations
     - ./alembic.ini:/app/alembic.ini
+    - ./tests:/app/tests
+    - ./scripts:/app/scripts
+    - ./data:/app/data
   env_file: .env
   restart: unless-stopped
 
@@ -61,6 +64,19 @@ services:
   retrieval:
     <<: *service-base
     command: uvicorn services.retrieval.app.main:app --host 0.0.0.0 --port 8003 --reload
+    # YAML merge не объединяет списки, поэтому базовые тома перечислены заново + кэш моделей.
+    volumes:
+      - ./services:/app/services
+      - ./shared:/app/shared
+      - ./migrations:/app/migrations
+      - ./alembic.ini:/app/alembic.ini
+      - ./tests:/app/tests
+      - ./scripts:/app/scripts
+      - ./data:/app/data
+      - hf_cache:/root/.cache/huggingface
+    environment:
+      # fastembed по умолчанию кэширует в /tmp — кладём в тот же том.
+      FASTEMBED_CACHE_PATH: /root/.cache/huggingface/fastembed
     ports:
       - "8003:8003"
     depends_on:
@@ -103,3 +119,4 @@ services:
 volumes:
   postgres_data:
   qdrant_data:
+  hf_cache:

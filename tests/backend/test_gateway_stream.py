@@ -13,6 +13,7 @@ import httpx
 import pytest
 from httpx import ASGITransport, AsyncClient
 
+from services.gateway.app.graph import build_retrieval_query, graph, initial_state
 from services.gateway.app.main import app as gateway_app
 from shared.settings import settings
 from tests.conftest import auth_headers
@@ -51,6 +52,24 @@ RULE_HITS = [
 ]
 
 
+FEVER_SOURCE = "Синтетическая сводка CDSS: Лихорадка у взрослых"
+COUGH_SOURCE = "Синтетическая сводка CDSS: Кашель у взрослых"
+RETRIEVED_CHUNKS = [
+    {
+        "chunk_id": chunk_id,
+        "text": text,
+        "source": source,
+        "section": "Диагностика",
+        "score": score,
+    }
+    for chunk_id, source, text, score in [
+        ("fever-adult-001", FEVER_SOURCE, "Лихорадка — 38,0 °C и выше.", 0.9),
+        ("fever-adult-002", FEVER_SOURCE, "Тактика при лихорадке.", 0.6),
+        ("cough-adult-001", COUGH_SOURCE, "Кашель дольше 3 недель.", 0.5),
+    ]
+]
+
+
 class _FakeResponse:
     def __init__(self, payload: dict[str, Any], status_code: int = 200) -> None:
         self._payload = payload
@@ -74,7 +93,7 @@ def _payload_for(url: str) -> dict[str, Any]:
     if "/evaluate" in url:
         return {"request_id": str(uuid4()), "hits": RULE_HITS}
     if "/search" in url:
-        return {"request_id": str(uuid4()), "chunks": []}
+        return {"request_id": str(uuid4()), "chunks": RETRIEVED_CHUNKS}
     if "/event" in url:
         return {
             "id": 1,
@@ -181,6 +200,75 @@ async def test_stream_template_event_order(
     done = events[-1][1]
     assert done["requires_review"] is False
     assert "request_id" in done
+    assert done["sources"] == [FEVER_SOURCE, COUGH_SOURCE]
+    assert f"[{FEVER_SOURCE}]" in summary
+
+    snapshot = await graph.aget_state(
+        {"configurable": {"thread_id": "00000000-0000-0000-0000-000000000001"}}
+    )
+    assert len(snapshot.values["retrieved"]) == len(RETRIEVED_CHUNKS)
+
+
+async def test_recommend_returns_unique_sources_and_prompts_with_chunks(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(settings, "generate_mode", "llm")
+    monkeypatch.setattr(settings, "deepseek_api_key", "sk-test-key")
+    seen: list[list[dict]] = []
+
+    async def fake_complete(messages: list[dict], temperature: float = 0.2):
+        seen.append(messages)
+        return f"Резюме [{FEVER_SOURCE}].", None
+
+    monkeypatch.setattr("services.gateway.app.graph.complete_chat", fake_complete)
+    response = await client.post(
+        "/recommend",
+        json={"patient_id": "00000000-0000-0000-0000-000000000001", "text": "лихорадка 38.5"},
+        headers=auth_headers(),
+    )
+    assert response.status_code == 200
+    assert response.json()["sources"] == [FEVER_SOURCE, COUGH_SOURCE]
+    prompt = json.loads(seen[0][1]["content"])
+    assert prompt["retrieved"][0] == {
+        "source": FEVER_SOURCE,
+        "section": "Диагностика",
+        "text": "Лихорадка — 38,0 °C и выше.",
+    }
+
+
+@pytest.mark.parametrize("failure", ["connect", "status_500"])
+async def test_recommend_survives_retrieval_failure(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    monkeypatch.setattr(settings, "generate_mode", "template")
+    mocked_post = httpx.AsyncClient.post
+
+    async def broken_search(self: httpx.AsyncClient, url: Any, *args: Any, **kwargs: Any):
+        if "/search" in str(url):
+            if failure == "connect":
+                raise httpx.ConnectError("retrieval is down")
+            return _FakeResponse({}, status_code=500)
+        return await mocked_post(self, url, *args, **kwargs)
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", broken_search)
+    response = await client.post(
+        "/recommend",
+        json={"patient_id": "00000000-0000-0000-0000-000000000001", "text": "кашель"},
+        headers=auth_headers(),
+    )
+    assert response.status_code == 200
+    assert response.json()["sources"] == []
+
+
+def test_retrieval_query_uses_facts_and_rules() -> None:
+    state = initial_state("00000000-0000-0000-0000-000000000001", "жалобы")
+    state["facts"] = [
+        {"entity": "кашель", "assertion_status": "present"},
+        {"entity": "боль в груди", "assertion_status": "absent"},
+    ]
+    state["rule_hits"] = [{"explanation": "правило"}]
+    assert build_retrieval_query(state) == "жалобы кашель правило"
+    assert build_retrieval_query(initial_state("p", "  ")) == ""
 
 
 async def test_stream_llm_tokens_and_usage(
@@ -219,43 +307,14 @@ def _live_gateway_url() -> str:
     return "http://127.0.0.1:8000"
 
 
-def _live_identity_url() -> str:
-    if os.environ.get("IDENTITY_URL") and "identity:" not in os.environ.get("IDENTITY_URL", ""):
-        return os.environ["IDENTITY_URL"].rstrip("/")
-    if Path("/.dockerenv").exists():
-        return "http://identity:8008"
-    return "http://127.0.0.1:8008"
-
-
-async def _live_access_token() -> str:
-    email = f"stream-{uuid4().hex[:10]}@test.com"
-    password = "verify123"
-    identity = _live_identity_url()
-    async with httpx.AsyncClient(timeout=15.0) as client:
-        register = await client.post(
-            f"{identity}/auth/register",
-            json={"email": email, "password": password, "full_name": "Stream Test"},
-        )
-        assert register.status_code in (200, 201), register.text[:200]
-        login = await client.post(
-            f"{identity}/auth/login",
-            json={"email": email, "password": password},
-        )
-        assert login.status_code == 200, login.text[:200]
-        token = login.json().get("access_token")
-        assert token
-        return str(token)
-
-
 @pytest.mark.integration_llm
 @pytest.mark.skipif(
     not settings.deepseek_api_key or "replace-me" in settings.deepseek_api_key,
     reason="DEEPSEEK_API_KEY не задан",
 )
-async def test_recommend_stream_real_llm() -> None:
+async def test_recommend_stream_real_llm(token: str) -> None:
     timeout = httpx.Timeout(15.0)
     events: list[tuple[str, dict[str, Any]]] = []
-    token = await _live_access_token()
     async with httpx.AsyncClient(timeout=timeout) as client:
         async with client.stream(
             "GET",
@@ -285,3 +344,25 @@ async def test_recommend_stream_real_llm() -> None:
     usage = events[-1][1].get("usage")
     if usage:
         assert usage.get("prompt_tokens", 0) > 0
+
+
+@pytest.mark.integration_llm
+@pytest.mark.skipif(
+    not settings.deepseek_api_key or "replace-me" in settings.deepseek_api_key,
+    reason="DEEPSEEK_API_KEY не задан",
+)
+async def test_recommend_rag_real_llm(token: str) -> None:
+    """Нужен поднятый стек и выполненный scripts/ingest_guidelines.py."""
+    async with httpx.AsyncClient(timeout=90.0) as client:
+        response = await client.post(
+            f"{_live_gateway_url()}/recommend",
+            json={
+                "patient_id": "00000000-0000-0000-0000-000000000001",
+                "text": "лихорадка 38.5, кашель 3 дня",
+            },
+            headers={"Authorization": f"Bearer {token}"},
+        )
+    assert response.status_code == 200, response.text[:200]
+    body = response.json()
+    assert body["sources"], "sources пуст: выполнен ли ingest?"
+    assert any(source in body["summary"] for source in body["sources"]), body["summary"]
