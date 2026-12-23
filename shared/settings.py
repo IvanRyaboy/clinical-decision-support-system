@@ -27,6 +27,7 @@ class Settings(BaseSettings):
     ruleset_path: str = "/app/data/rules/rules_v1.json"
     fever_threshold_celsius: float = 38.0
     patients_path: str = "/app/data/patients.json"
+    ehr_timeout_seconds: float = 2.0
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 

@@ -542,7 +542,19 @@ def check_patient_context(token: str | None) -> None:
                 assert body["patient_age"] >= 18, body["patient_age"]
                 assert sources, "adult patient: sources пуст"
                 assert not pediatric, f"adult patient got pediatric sources: {pediatric}"
-    ok("age-aware retrieval: child avoids adult sources, adult avoids pediatric sources")
+        ok("age-aware retrieval: child avoids adult sources, adult avoids pediatric sources")
+
+        # 14.4: возраст берётся только из EHR, в тексте нет слов о ребёнке.
+        sources = recommend(child, "кашель 5 дней").get("sources") or []
+        adult = [s for s in sources if "взросл" in s.lower()]
+        assert not adult, f"child with neutral text got adult sources: {adult}"
+        assert any("дет" in s.lower() for s in sources), (
+            f"child with neutral text got no pediatric source: {sources}"
+        )
+        sources = recommend(PATIENT_ID, "кашель 5 дней").get("sources") or []
+        pediatric = [s for s in sources if "дет" in s.lower()]
+        assert not pediatric, f"adult got pediatric sources: {pediatric}"
+    ok("age-based routing without lexical hints in the text")
 
 
 def main() -> int:

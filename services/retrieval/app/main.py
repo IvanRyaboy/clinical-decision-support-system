@@ -62,20 +62,14 @@ async def health() -> HealthStatus:
 
 
 def filter_points(points: list[ScoredPoint], req: RetrievalRequest) -> list[ScoredPoint]:
-    """Порог релевантности и исключение по терминам. points отсортированы по убыванию score."""
+    """Исключение по терминам → порог релевантности → top_k.
+
+    points отсортированы по убыванию score. Порог считается от лучшего из оставшихся:
+    иначе исключённый чанк задаёт cutoff и вытесняет релевантные.
+    """
     if not points:
         return []
-    top_score = float(points[0].score)
-    if top_score <= 0:
-        return []
-    cutoff = top_score * req.min_score_ratio
-    if req.min_abs_score > 0:
-        cutoff = max(cutoff, req.min_abs_score)
-    kept = [p for p in points if float(p.score) >= cutoff]
-    # top-1 остаётся (если прошёл abs), чтобы валидный запрос не давал пустой результат.
-    if not kept and (req.min_abs_score == 0 or top_score >= req.min_abs_score):
-        kept = [points[0]]
-    after_threshold = len(kept)
+    total_before = len(points)
 
     terms = [t.lower() for t in req.exclude_source_terms if t.strip()]
     if terms:
@@ -86,16 +80,36 @@ def filter_points(points: list[ScoredPoint], req: RetrievalRequest) -> list[Scor
             source = str((point.payload or {}).get("source") or "").lower()
             return any(term in source for term in terms)
 
-        kept = [p for p in kept if not _hit(p)]
+        points = [p for p in points if not _hit(p)]
+        if not points:
+            log.info(
+                "retrieval_all_excluded",
+                top_k=req.top_k,
+                total_before=total_before,
+                exclude_terms=req.exclude_source_terms,
+            )
+            return []
+
+    top_score = float(points[0].score)
+    if top_score <= 0:
+        return []
+    cutoff = top_score * req.min_score_ratio
+    if req.min_abs_score > 0:
+        cutoff = max(cutoff, req.min_abs_score)
+    kept = [p for p in points if float(p.score) >= cutoff][: req.top_k]
+    # top-1 остаётся (если прошёл abs), чтобы валидный запрос не давал пустой результат.
+    if not kept and (req.min_abs_score == 0 or top_score >= req.min_abs_score):
+        kept = [points[0]]
 
     log.info(
         "retrieval_results",
-        total_before=len(points),
-        after_threshold=after_threshold,
-        after_exclude=len(kept),
+        total_before=total_before,
+        after_exclude=len(points),
+        after_threshold=len(kept),
         top_score=round(top_score, 4),
         cutoff=round(cutoff, 4),
         abs_min=req.min_abs_score,
+        exclude_terms=req.exclude_source_terms,
     )
     return kept
 

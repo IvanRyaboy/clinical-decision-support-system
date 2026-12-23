@@ -32,7 +32,8 @@ from shared.settings import settings
 COLLECTION = "guidelines"
 DENSE_VECTOR = ""  # безымянный вектор коллекции
 SPARSE_VECTOR = "text"
-_PREFETCH_FACTOR = 3
+# Кандидатов берётся с запасом: часть отсеет exclude_source_terms ещё до порога.
+_OVERFETCH_FACTOR = 5
 
 
 def make_client(timeout: float = 5) -> AsyncQdrantClient:
@@ -80,7 +81,8 @@ async def upsert_chunks(client: AsyncQdrantClient, chunks: list[dict[str, Any]])
 async def query_hybrid(
     client: AsyncQdrantClient, dense: list[float], sparse: SparseVector, top_k: int
 ) -> list[ScoredPoint]:
-    limit = top_k * _PREFETCH_FACTOR
+    """До top_k * _OVERFETCH_FACTOR кандидатов по убыванию score; до top_k режет вызывающий."""
+    limit = top_k * _OVERFETCH_FACTOR
     prefetch = [Prefetch(query=dense, using=DENSE_VECTOR, limit=limit)]
     if sparse.indices:  # запрос из одних стоп-слов даёт пустой sparse-вектор
         prefetch.append(Prefetch(query=sparse, using=SPARSE_VECTOR, limit=limit))
@@ -88,7 +90,7 @@ async def query_hybrid(
         collection_name=COLLECTION,
         prefetch=prefetch,
         query=FusionQuery(fusion=Fusion.RRF),
-        limit=top_k,
+        limit=limit,
         with_payload=True,
     )
     return response.points

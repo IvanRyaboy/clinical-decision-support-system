@@ -207,6 +207,8 @@ docker compose run --rm retrieval python scripts/ingest_guidelines.py
 - **Sparse:** fastembed BM25 `Qdrant/bm25` с русским стеммингом; IDF считает Qdrant.
 - **Fusion:** RRF (Qdrant Query API). `score` — ранговый, это не вероятность и не степень
   релевантности.
+- **Порядок фильтрации:** из Qdrant берётся `top_k * 5` кандидатов (prefetch обеих ветвей и
+  итоговый limit) → `exclude_source_terms` → порог релевантности → не больше `top_k`.
 - **Reranker** не используется; добавим, если порога релевантности (ниже) не хватит.
 - Модели кэшируются в томе `hf_cache`. Первый старт retrieval скачивает их (нужен интернет);
   до конца загрузки (`"event": "models_loaded"` в логах) поиск может не уложиться в таймаут
@@ -215,14 +217,16 @@ docker compose run --rm retrieval python scripts/ingest_guidelines.py
 
 ### Порог релевантности
 
-- `min_score_ratio`: `cutoff = top_score * ratio`. Default `0.55` действует для прямого `/search`;
+- `min_score_ratio`: `cutoff = top_score * ratio`, где `top_score` — лучший из оставшихся после
+  `exclude_source_terms`. Default `0.55` действует для прямого `/search`;
   gateway передаёт `0.40`, чтобы при нескольких жалобах не терять вторую (например, кашель рядом с
   лихорадкой).
 - `min_abs_score` (default `0.0`): абсолютный floor. Имеет смысл только для cosine-score (около `0.15`);
   для RRF оставить `0`. Qdrant считает RRF как сумму `1/(2 + rank)` по двум ветвям, поэтому score
   лежит примерно в `0.1–1.0` и похож на cosine, но отражает только ранг.
-- Top-1 сохраняется, если прошёл `min_abs_score`, чтобы валидный запрос не давал пустой результат
-  (кроме случая, когда его отсёк `exclude_source_terms`).
+- Top-1 из оставшихся после `exclude_source_terms` сохраняется, если прошёл `min_abs_score`, чтобы
+  валидный запрос не давал пустой результат. Если исключены все кандидаты, ответ пуст, в логах
+  `"event": "retrieval_all_excluded"`.
 - `exclude_source_terms`: band-aid против источников не той возрастной группы. Gateway выбирает
   термины по `patient_age` из EHR (см. «Patient context»): младше 18 — `взросл`, иначе (в том числе
   при неизвестном возрасте) — `дет`, `ребён`, `ребен`. Слова в тексте жалоб на выбор не влияют.
@@ -230,12 +234,12 @@ docker compose run --rm retrieval python scripts/ingest_guidelines.py
   подстрока `дет` есть в «будет», «свидетельствует», «противопоказан детям». Чанк с нейтральным
   названием источника не отсекается.
 - Как подобрать: смотрите `"event": "retrieval_results"` в логах retrieval (`total_before`,
-  `after_threshold`, `after_exclude`, `top_score`, `cutoff`) на 5–10 запросах.
+  `after_exclude`, `after_threshold`, `top_score`, `cutoff`, `exclude_terms`) на 5–10 запросах.
 
 ### Pipeline
 
 `input_text` + `entity` фактов (кроме `absent`, до 5) + `explanation` правил (до 2) → query →
-top-5 чанков → порог релевантности → в промпт generate как JSON (`source`, `section`, `text` до 500 символов) →
+исключение по возрасту → порог релевантности → до 5 чанков → в промпт generate как JSON (`source`, `section`, `text` до 500 символов) →
 уникальные `source` в `Recommendation.sources` (и в SSE-событии `done`).
 
 Retrieval — best-effort: если Qdrant или сервис недоступен, `/recommend` отвечает 200 с
@@ -347,8 +351,8 @@ Invoke-RestMethod -Method Post http://127.0.0.1:8003/search -ContentType 'applic
   Реестр читается при старте (`PATIENTS_PATH`); после правки файла —
   `docker compose restart ehr_connector`. `/health`: `checks.patients_loaded`, `checks.count`.
   Если файл не читается, сервис стартует с `status="degraded"` и всем отдаёт встроенный default.
-- Gateway: `node_load_patient` — первый узел графа. Он получает FHIR Patient (таймаут 5 с),
-  считает возраст и передаёт `patient_age`, `patient_sex` в `RuleEvaluationRequest`. FHIR `gender`,
+- Gateway: `node_load_patient` — первый узел графа. Он получает FHIR Patient (таймаут 2 с,
+  `EHR_TIMEOUT_SECONDS`; по таймауту warning `ehr_connector_timeout`), считает возраст и передаёт `patient_age`, `patient_sex` в `RuleEvaluationRequest`. FHIR `gender`,
   отличный от `male`/`female`, превращается в `unknown`.
 - `patient_age` и `patient_sex` есть в `Recommendation`, в SSE-событии `done` и в audit
   `recommendation_completed`.
@@ -359,7 +363,9 @@ Invoke-RestMethod -Method Post http://127.0.0.1:8003/search -ContentType 'applic
   (SBP < 90 или DBP ≤ 60, warning), `pneumonia-crb65-high` (оба компонента, critical).
   На «пневмония + возраст + гипотензия» срабатывают все три и `pneumonia-antibiotics-info`.
 - Age-aware retrieval: при `patient_age < 18` отсекаются источники со словом `взросл`, иначе —
-  `дет`/`ребён`/`ребен`.
+  `дет`/`ребён`/`ребен`. Исключение идёт до расчёта порога, поэтому он считается только по
+  подходящим по возрасту и нейтральным источникам, а запас `top_k * 5` позволяет им подняться
+  на место исключённых.
 
 ### Ограничения фазы 9
 
@@ -368,11 +374,14 @@ Invoke-RestMethod -Method Post http://127.0.0.1:8003/search -ContentType 'applic
   взрослом или неизвестном `patient_id` пациент считается взрослым. Ограничение 7.x закрыто лишь
   для пациентов, заведённых в реестре.
 - При недоступности `ehr_connector` возраст `None`: возрастные правила не срабатывают, retrieval
-  работает как для взрослого (в том числе для ребёнка), а ответ задерживается примерно на 5 с.
-- Возрастной фильтр применяется после top-k и порога релевантности. Поэтому ребёнок может не
-  получить детский источник: на «кашель 5 дней» `cough-child-001` стоит 5-м (0.25) и не проходит
-  cutoff 0.40 от взрослого top-1. Источники с нейтральным названием (парацетамол, астма) со
-  взрослыми порогами ребёнку по-прежнему попадают. Нужен metadata-фильтр в самом поиске.
+  работает как для взрослого (в том числе для ребёнка), а ответ задерживается на 2 с. Замер на
+  dev-стенде: медиана `/recommend` 7.0 с против 4.2 с при работающем сервисе (остальной разброс —
+  LLM).
+- Ребёнок может не получить детский источник, если в корпусе его нет по теме или запрос лексически
+  беден: фильтр не добавляет релевантности, а только убирает взрослые чанки.
+- Источники с нейтральным названием (астма, пневмония, парацетамол) со взрослыми порогами ребёнку
+  по-прежнему попадают и могут стоять выше детского. Решение — metadata-тег `population` на чанках
+  (фаза 10) вместо substring-фильтра по `source`.
 - `patient_sex` в правилах пока не используется (CRB-65 от пола не зависит).
 - Гипертонический криз (≥ 180 / ≥ 120) от возраста не зависит. Детские нормы АД не учитываются.
 - Multi-BP из фазы 8 не закрыто: компоненты CRB-65 тоже сопоставляются с любым из измерений.
@@ -506,6 +515,8 @@ Docker Desktop на Windows пробрасывает порты только н�
 - v0.6.3 — fix: `hypertensive-urgency` = (SBP ≥ 160 OR DBP ≥ 100) вне диапазона криза (в v0.6.2 требовались оба значения).
 
 - v0.7 — фаза 9: FHIR Patient из реестра, CRB-65 partial, age-aware retrieval.
+- v0.7.1 — fix: `exclude_source_terms` применяется до порога (в v0.7 ребёнок мог остаться без
+  детского источника); overfetch `top_k * 5`; таймаут `ehr_connector` 2 с.
 
 ## Структура проекта
 

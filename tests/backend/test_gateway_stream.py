@@ -8,6 +8,7 @@ from collections.abc import AsyncIterator
 from datetime import date
 from pathlib import Path
 from typing import Any
+from unittest.mock import MagicMock
 from uuid import uuid4
 
 import httpx
@@ -347,6 +348,34 @@ async def test_recommend_survives_ehr_failure(
     assert body["rule_hits"]
     assert sent["evaluate"]["patient_age"] is None
     assert sent["search"]["exclude_source_terms"] == PEDIATRIC_EXCLUDED
+
+
+async def test_ehr_timeout_is_short_and_logged(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(settings, "generate_mode", "template")
+    monkeypatch.setattr(settings, "ehr_timeout_seconds", 0.5)
+    log = MagicMock()
+    monkeypatch.setattr("services.gateway.app.graph.log", log)
+    mocked_get = httpx.AsyncClient.get
+    timeouts: list[httpx.Timeout] = []
+
+    async def slow_get(self: httpx.AsyncClient, url: Any, *args: Any, **kwargs: Any):
+        if "/patient/" not in str(url):
+            return await mocked_get(self, url, *args, **kwargs)
+        timeouts.append(self.timeout)
+        raise httpx.ConnectTimeout("")
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", slow_get)
+    body = await _recommend(client)
+    assert timeouts == [httpx.Timeout(0.5)]
+    assert (body["patient_age"], body["patient_sex"]) == (None, None)
+    assert body["rule_hits"]
+    assert log.warning.call_args_list[0].args == ("ehr_connector_timeout",)
+
+
+def test_ehr_timeout_default() -> None:
+    assert type(settings).model_fields["ehr_timeout_seconds"].default == 2.0
 
 
 def test_age_from_birthdate() -> None:

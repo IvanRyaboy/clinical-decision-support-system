@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import httpx
 import pytest
@@ -201,6 +202,89 @@ def test_exclude_source_terms_ignores_text() -> None:
     )
     request = RetrievalRequest(query="аспирин", exclude_source_terms=["дет"])
     assert retrieval_main.filter_points([point], request) == [point]
+
+
+_ADULT = "Кашель у взрослых"
+_CHILD = "Кашель у детей"
+
+
+async def _search_points(
+    api: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    points: list[ScoredPoint],
+    exclude: list[str],
+) -> list[str]:
+    """/search с заданными score: RRF Qdrant точные значения задать не позволяет."""
+
+    class _Client:
+        async def close(self) -> None:
+            return None
+
+    async def _hybrid(*args: object) -> list[ScoredPoint]:
+        return points
+
+    monkeypatch.setattr(retrieval_main, "make_client", lambda *args, **kwargs: _Client())
+    monkeypatch.setattr(retrieval_main, "hybrid_search", _hybrid)
+    response = await api.post(
+        "/search",
+        json={"query": "кашель", "min_score_ratio": 0.55, "exclude_source_terms": exclude},
+    )
+    assert response.status_code == 200
+    return [chunk["source"] for chunk in response.json()["chunks"]]
+
+
+def _mixed_points() -> list[ScoredPoint]:
+    return _points(1.0, 0.9, 0.8, 0.45, 0.40, sources=[_ADULT] * 3 + [_CHILD] * 2)
+
+
+async def test_exclude_before_threshold(
+    api: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sources = await _search_points(api, monkeypatch, _mixed_points(), ["дет"])
+    assert sources == [_ADULT] * 3
+
+
+async def test_exclude_child_takes_pediatric(
+    api: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Порог считается от 0.45, а не от взрослого 1.0.
+    sources = await _search_points(api, monkeypatch, _mixed_points(), ["взросл"])
+    assert sources == [_CHILD] * 2
+
+
+async def test_exclude_all_returns_empty(
+    api: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    log = MagicMock()
+    monkeypatch.setattr(retrieval_main, "log", log)
+    points = _points(1.0, 0.5, sources=[_CHILD] * 2)
+    assert await _search_points(api, monkeypatch, points, ["дет"]) == []
+    log.info.assert_any_call(
+        "retrieval_all_excluded", top_k=5, total_before=2, exclude_terms=["дет"]
+    )
+
+
+def test_result_is_cut_to_top_k() -> None:
+    assert _kept_scores(_points(1.0, 0.9, 0.8, 0.7), top_k=2) == [1.0, 0.9]
+
+
+@pytest.mark.usefixtures("fake_dense")
+async def test_excluded_chunks_are_backfilled_beyond_top_k(
+    memory_client: AsyncQdrantClient, api: AsyncClient
+) -> None:
+    """Детский чанк ниже top_k в общей выдаче всё равно доходит до ребёнка."""
+    rows = [(f"adult-{i}", _ADULT, "кашель кашель кашель") for i in range(4)]
+    rows.append(("child", _CHILD, "лихорадка"))
+    await store.ensure_collection(memory_client)
+    await store.upsert_chunks(
+        memory_client,
+        [{"id": i, "source": source, "text": text} for i, source, text in rows],
+    )
+    query = {"query": "кашель", "top_k": 2, "min_score_ratio": 0.55}
+    unfiltered = (await api.post("/search", json=query)).json()["chunks"]
+    assert [c["source"] for c in unfiltered] == [_ADULT] * 2
+    filtered = await api.post("/search", json={**query, "exclude_source_terms": ["взросл"]})
+    assert [c["chunk_id"] for c in filtered.json()["chunks"]] == ["child"]
 
 
 def test_corpus_is_well_formed() -> None:

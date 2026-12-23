@@ -59,7 +59,6 @@ _MIN_ABS_SCORE = 0.0
 _PEDIATRIC_EXCLUDE_TERMS = ("дет", "ребён", "ребен")
 _ADULT_EXCLUDE_TERMS = ("взросл",)
 _ADULT_AGE = 18
-_EHR_TIMEOUT = 5.0
 
 
 class RecommendationState(TypedDict):
@@ -148,11 +147,17 @@ async def node_load_patient(state: RecommendationState) -> dict[str, Any]:
     events = [*state.get("events", []), "load_patient"]
     try:
         patient = await _get_json(
-            f"{settings.ehr_url}/patient/{state['patient_id']}", timeout=_EHR_TIMEOUT
+            f"{settings.ehr_url}/patient/{state['patient_id']}",
+            timeout=settings.ehr_timeout_seconds,
         )
     except (httpx.HTTPError, ValueError) as exc:
         # EHR — best-effort: без контекста возрастные правила просто не срабатывают.
-        log.warning("patient_load_failed", error=repr(exc)[:300])
+        event = (
+            "ehr_connector_timeout"
+            if isinstance(exc, httpx.TimeoutException)
+            else "patient_load_failed"
+        )
+        log.warning(event, error=repr(exc)[:300])
         return {"patient_age": None, "patient_sex": None, "events": events}
     return {
         "patient_age": _age_from_birthdate(patient.get("birthDate")),
