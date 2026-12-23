@@ -1,0 +1,170 @@
+"""Unit-тесты JWT-зависимости gateway без сети и без LLM."""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from typing import Any
+from uuid import uuid4
+
+import httpx
+import pytest
+from fastapi import HTTPException
+from httpx import ASGITransport, AsyncClient
+from jose import jwt
+
+from services.gateway.app.auth_dep import get_current_user
+from services.gateway.app.main import app as gateway_app
+from shared.schemas import CurrentUser
+from shared.settings import settings
+from tests.conftest import auth_headers, make_access_token
+
+PATIENT_ID = "00000000-0000-0000-0000-000000000001"
+EXTRACT_FACTS = [
+    {
+        "entity": "кашель",
+        "value": "3 дня",
+        "unit": None,
+        "assertion_status": "present",
+        "evidence_quote": None,
+        "confidence": 0.9,
+        "code": None,
+        "code_system": None,
+    }
+]
+RULE_HITS = [
+    {
+        "rule_id": "stub-fever-rule",
+        "severity": "info",
+        "explanation": "Stub rule",
+        "supporting_facts": [],
+    }
+]
+
+
+class _FakeResponse:
+    def __init__(self, payload: dict[str, Any], status_code: int = 200) -> None:
+        self._payload = payload
+        self.status_code = status_code
+
+    def raise_for_status(self) -> None:
+        if self.status_code >= 400:
+            raise httpx.HTTPStatusError(
+                "mock error",
+                request=httpx.Request("POST", "http://mock"),
+                response=httpx.Response(self.status_code),
+            )
+
+    def json(self) -> dict[str, Any]:
+        return self._payload
+
+
+def _payload_for(url: str) -> dict[str, Any]:
+    if "/extract" in url:
+        return {"request_id": str(uuid4()), "facts": EXTRACT_FACTS, "model": "stub-extraction"}
+    if "/evaluate" in url:
+        return {"request_id": str(uuid4()), "hits": RULE_HITS}
+    if "/search" in url:
+        return {"request_id": str(uuid4()), "chunks": []}
+    if "/event" in url:
+        return {
+            "id": 1,
+            "actor_id": "user-1",
+            "service": "gateway",
+            "action": "recommendation_completed",
+        }
+    raise AssertionError(f"Unexpected upstream URL in mock: {url}")
+
+
+@pytest.fixture(autouse=True)
+def _auth_and_template(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(settings, "auth_required", True)
+    monkeypatch.setattr(settings, "generate_mode", "template")
+
+
+@pytest.fixture
+def mock_upstreams(monkeypatch: pytest.MonkeyPatch) -> None:
+    original_post = httpx.AsyncClient.post
+
+    async def fake_post(self: httpx.AsyncClient, url: Any, *args: Any, **kwargs: Any):
+        url_str = str(url)
+        if isinstance(getattr(self, "_transport", None), ASGITransport):
+            return await original_post(self, url, *args, **kwargs)
+        return _FakeResponse(_payload_for(url_str))
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
+
+
+def test_get_current_user_accepts_valid_token() -> None:
+    token = make_access_token("user-42", "doc@clinic.test")
+    user = get_current_user(authorization=f"Bearer {token}")
+    assert isinstance(user, CurrentUser)
+    assert user.user_id == "user-42"
+    assert user.email == "doc@clinic.test"
+    assert user.exp is not None
+
+
+def test_get_current_user_reads_sub_claim() -> None:
+    now = datetime.now(timezone.utc)
+    token = jwt.encode(
+        {
+            "sub": "sub-user",
+            "email": "sub@clinic.test",
+            "exp": now + timedelta(hours=1),
+        },
+        settings.jwt_secret,
+        algorithm="HS256",
+    )
+    user = get_current_user(authorization=f"Bearer {token}")
+    assert user.user_id == "sub-user"
+    assert user.email == "sub@clinic.test"
+
+
+def test_get_current_user_rejects_invalid_token() -> None:
+    with pytest.raises(HTTPException) as exc_info:
+        get_current_user(authorization="Bearer not-a-jwt")
+    assert exc_info.value.status_code == 401
+
+
+def test_get_current_user_rejects_missing_header() -> None:
+    with pytest.raises(HTTPException) as exc_info:
+        get_current_user(authorization=None)
+    assert exc_info.value.status_code == 401
+
+
+def test_get_current_user_anonymous_when_auth_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "auth_required", False)
+    user = get_current_user(authorization=None)
+    assert user.user_id == "anonymous"
+    assert user.email == "anonymous@local"
+
+
+async def test_recommend_without_token_is_401(mock_upstreams: None) -> None:
+    transport = ASGITransport(app=gateway_app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.post(
+            "/recommend",
+            json={"patient_id": PATIENT_ID, "text": "кашель"},
+        )
+    assert response.status_code == 401
+
+
+async def test_recommend_with_bearer_is_200(mock_upstreams: None) -> None:
+    transport = ASGITransport(app=gateway_app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.post(
+            "/recommend",
+            json={"patient_id": PATIENT_ID, "text": "кашель"},
+            headers=auth_headers("user-1", "user@test.com"),
+        )
+    assert response.status_code == 200
+    body = response.json()
+    assert body["facts"]
+
+
+async def test_health_stays_open() -> None:
+    transport = ASGITransport(app=gateway_app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.get("/health")
+    assert response.status_code == 200

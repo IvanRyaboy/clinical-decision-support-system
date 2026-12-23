@@ -136,3 +136,9 @@ class TokenResponse(BaseModel):
     token_type: str = "bearer"
     user_id: str
     email: str
+
+
+class CurrentUser(BaseModel):
+    user_id: str
+    email: str
+    exp: int | None = None

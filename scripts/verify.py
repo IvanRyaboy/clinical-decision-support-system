@@ -1,14 +1,18 @@
 """Сквозная проверка поднятого стека (docker compose up): python scripts/verify.py
 
-Шаги: 1 health, 2 gateway /recommend, 3 SSE-стрим, 4 audit (цепочка хэшей),
-5 identity (JWT), 6 extraction (stub / llm), 7 SSE streaming generate.
+Шаги: health, auth, login, gateway /recommend, SSE-стрим, audit (цепочка хэшей),
+audit actor_id, identity (JWT), extraction (stub / llm), SSE streaming generate.
 Выход с кодом 1 при первой ошибке.
 """
 
+from __future__ import annotations
+
 import hashlib
 import json
+import os
 import sys
 import uuid
+from pathlib import Path
 
 import httpx
 
@@ -32,9 +36,45 @@ SERVICES = {
     "identity": 8008,
 }
 
+_LOGIN_USER_ID: str | None = None
+_LOGIN_EMAIL: str | None = None
+
 
 def ok(message: str) -> None:
     print(f"  [ok] {message}")
+
+
+def skipped(message: str) -> None:
+    print(f"  [skip] {message}")
+
+
+def _read_dotenv_value(name: str) -> str | None:
+    env_path = Path(".env")
+    if not env_path.exists():
+        return None
+    for raw in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        if key.strip() == name:
+            return value.strip().strip('"').strip("'")
+    return None
+
+
+def auth_required() -> bool:
+    raw = os.environ.get("AUTH_REQUIRED")
+    if raw is None:
+        raw = _read_dotenv_value("AUTH_REQUIRED")
+    if raw is None:
+        return True
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _auth_headers(token: str | None) -> dict[str, str]:
+    if not token:
+        return {}
+    return {"Authorization": f"Bearer {token}"}
 
 
 def check_health() -> None:
@@ -48,10 +88,68 @@ def check_health() -> None:
     ok(f"{len(SERVICES)} сервисов: status=ok")
 
 
-def check_gateway() -> None:
-    print("=== 2. Gateway /recommend ===")
-    with httpx.Client(timeout=60.0) as client:
+def check_auth_required() -> None:
+    print("=== 2. Auth required ===")
+    if not auth_required():
+        skipped("AUTH_REQUIRED=false, проверка 401 пропущена")
+        return
+    params = {"patient_id": PATIENT_ID, "text": TEXT}
+    with httpx.Client(timeout=15.0) as client:
+        r = client.get(f"{GATEWAY}/recommend", params=params)
+        assert r.status_code == 401, (
+            f"GET /recommend без токена -> {r.status_code}, ожидался 401 (auth is not enforced)"
+        )
         r = client.post(f"{GATEWAY}/recommend", json={"patient_id": PATIENT_ID, "text": TEXT})
+        assert r.status_code == 401, (
+            f"POST /recommend без токена -> {r.status_code}, ожидался 401 (auth is not enforced)"
+        )
+        r = client.get(f"{GATEWAY}/recommend/stream", params=params)
+        assert r.status_code == 401, (
+            f"GET /recommend/stream без токена -> {r.status_code}, ожидался 401"
+        )
+    ok("auth enforced on /recommend and /stream")
+
+
+def check_login_flow() -> str | None:
+    global _LOGIN_USER_ID, _LOGIN_EMAIL
+    print("=== 3. Login flow ===")
+    email = f"verify-{uuid.uuid4().hex[:10]}@test.com"
+    password = "verify123"
+    with httpx.Client(timeout=15.0) as client:
+        r = client.post(
+            f"{IDENTITY}/auth/register",
+            json={"email": email, "password": password, "full_name": "Verify Auth"},
+        )
+        if r.status_code not in (200, 201) and not auth_required():
+            skipped(f"login flow skipped: register -> {r.status_code}")
+            return None
+        assert r.status_code in (200, 201), f"register -> {r.status_code}: {r.text[:200]}"
+        r = client.post(f"{IDENTITY}/auth/login", json={"email": email, "password": password})
+        if r.status_code != 200 and not auth_required():
+            skipped(f"login flow skipped: login -> {r.status_code}")
+            return None
+        assert r.status_code == 200, f"login -> {r.status_code}: {r.text[:200]}"
+        body = r.json()
+        token = body.get("access_token")
+        assert token, f"login: нет access_token: {body}"
+        r = client.get(f"{IDENTITY}/auth/me", headers=_auth_headers(token))
+        assert r.status_code == 200, f"/auth/me -> {r.status_code}: {r.text[:200]}"
+        me = r.json()
+        _LOGIN_USER_ID = str(me.get("user_id") or body.get("user_id") or "")
+        _LOGIN_EMAIL = str(me.get("email") or email)
+        assert _LOGIN_USER_ID, f"/auth/me без user_id: {me}"
+    ok("login flow, token acquired")
+    return str(token)
+
+
+def check_gateway(token: str | None) -> None:
+    print("=== 4. Gateway /recommend ===")
+    with httpx.Client(timeout=60.0) as client:
+        r = client.post(
+            f"{GATEWAY}/recommend",
+            json={"patient_id": PATIENT_ID, "text": TEXT},
+            headers=_auth_headers(token),
+        )
         assert r.status_code == 200, f"recommend -> {r.status_code}: {r.text[:200]}"
         body = r.json()
     assert body["facts"], "recommend: нет фактов"
@@ -60,12 +158,15 @@ def check_gateway() -> None:
     ok(f"facts={len(body['facts'])} rule_hits={len(body['rule_hits'])}")
 
 
-def check_stream() -> None:
-    print("=== 3. SSE /recommend/stream ===")
+def check_stream(token: str | None) -> None:
+    print("=== 5. SSE /recommend/stream ===")
     events: list[str] = []
     with httpx.Client(timeout=60.0) as client:
         with client.stream(
-            "GET", f"{GATEWAY}/recommend/stream", params={"patient_id": PATIENT_ID, "text": TEXT}
+            "GET",
+            f"{GATEWAY}/recommend/stream",
+            params={"patient_id": PATIENT_ID, "text": TEXT},
+            headers=_auth_headers(token),
         ) as r:
             assert r.status_code == 200, f"stream -> {r.status_code}"
             for line in r.iter_lines():
@@ -77,7 +178,7 @@ def check_stream() -> None:
 
 
 def check_audit() -> None:
-    print("=== 4. Audit (цепочка хэшей) ===")
+    print("=== 6. Audit (цепочка хэшей) ===")
     with httpx.Client(timeout=10.0) as client:
         r = client.post(
             f"{AUDIT}/event",
@@ -106,8 +207,36 @@ def check_audit() -> None:
     ok(f"цепочка из {len(events)} событий целостна")
 
 
+def check_audit_actor(token: str | None) -> None:
+    print("=== 7. Audit actor_id ===")
+    with httpx.Client(timeout=60.0) as client:
+        r = client.post(
+            f"{GATEWAY}/recommend",
+            json={"patient_id": PATIENT_ID, "text": TEXT},
+            headers=_auth_headers(token),
+        )
+        assert r.status_code == 200, f"recommend -> {r.status_code}: {r.text[:200]}"
+        r = client.get(f"{AUDIT}/events", params={"limit": 5})
+        assert r.status_code == 200, f"audit /events -> {r.status_code}"
+        events = r.json()
+    completed = next((e for e in events if e.get("action") == "recommendation_completed"), None)
+    assert completed is not None, f"нет recommendation_completed среди {events}"
+    actor_id = str(completed.get("actor_id") or "")
+    if token:
+        expected = _LOGIN_USER_ID
+        assert expected, "login flow не сохранил user_id"
+        assert actor_id == expected, f"actor_id={actor_id!r}, ожидался user_id={expected!r}"
+        assert actor_id != "system", "actor_id всё ещё system"
+        payload = completed.get("payload") or {}
+        if _LOGIN_EMAIL:
+            assert payload.get("email") == _LOGIN_EMAIL, payload
+    else:
+        assert actor_id != "system", f"actor_id={actor_id!r}"
+    ok(f"audit actor_id={actor_id}")
+
+
 def check_identity() -> None:
-    print("=== 5. Identity ===")
+    print("=== 8. Identity ===")
     email = f"verify-{uuid.uuid4().hex[:8]}@example.com"
     creds = {"email": email, "password": "S3cret-pass!"}
     with httpx.Client(timeout=15.0) as client:
@@ -126,7 +255,7 @@ def check_identity() -> None:
 
 
 def check_extraction_modes() -> None:
-    print("=== 6. Extraction modes ===")
+    print("=== 9. Extraction modes ===")
     # Таймаут с запасом: в llm-режиме это уже настоящий вызов модели.
     with httpx.Client(timeout=60.0) as client:
         r = client.post(f"{EXTRACTION}/extract", json={"patient_id": PATIENT_ID, "text": TEXT})
@@ -175,14 +304,15 @@ def _parse_sse_events(lines: list[str]) -> list[tuple[str, dict]]:
     return events
 
 
-def check_streaming() -> None:
-    print("=== 7. SSE streaming ===")
+def check_streaming(token: str | None) -> None:
+    print("=== 10. SSE streaming ===")
     lines: list[str] = []
     with httpx.Client(timeout=60.0) as client:
         with client.stream(
             "GET",
             f"{GATEWAY}/recommend/stream",
             params={"patient_id": PATIENT_ID, "text": "кашель"},
+            headers=_auth_headers(token),
         ) as r:
             assert r.status_code == 200, f"stream -> {r.status_code}"
             for line in r.iter_lines():
@@ -213,12 +343,15 @@ def main() -> int:
         sys.stdout.reconfigure(encoding="utf-8")
     try:
         check_health()
-        check_gateway()
-        check_stream()
+        check_auth_required()
+        token = check_login_flow()
+        check_gateway(token)
+        check_stream(token)
         check_audit()
+        check_audit_actor(token)
         check_identity()
         check_extraction_modes()
-        check_streaming()
+        check_streaming(token)
     except (AssertionError, httpx.HTTPError) as exc:
         print(f"\nFAILED: {type(exc).__name__}: {exc}")
         return 1

@@ -9,6 +9,7 @@ from httpx import ASGITransport, AsyncClient
 
 from services.gateway.app.main import app as gateway_app
 from shared.settings import settings
+from tests.conftest import auth_headers
 
 PATIENT_ID = "00000000-0000-0000-0000-000000000001"
 EXTRACT_FACTS = [
@@ -108,6 +109,7 @@ async def test_recommend_endpoint(client: AsyncClient) -> None:
     response = await client.post(
         "/recommend",
         json={"patient_id": PATIENT_ID, "text": "кашель 3 дня, температура 38.5"},
+        headers=auth_headers(),
     )
     assert response.status_code == 200
     body = response.json()

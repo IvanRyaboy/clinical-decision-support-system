@@ -15,6 +15,7 @@ from httpx import ASGITransport, AsyncClient
 
 from services.gateway.app.main import app as gateway_app
 from shared.settings import settings
+from tests.conftest import auth_headers
 
 EXTRACT_FACTS = [
     {
@@ -142,6 +143,7 @@ async def _read_stream(client: AsyncClient) -> list[tuple[str, dict[str, Any]]]:
             "patient_id": "00000000-0000-0000-0000-000000000001",
             "text": "кашель 3 дня, температура 38.5",
         },
+        headers=auth_headers(),
     ) as response:
         assert response.status_code == 200
         async for line in response.aiter_lines():
@@ -217,6 +219,34 @@ def _live_gateway_url() -> str:
     return "http://127.0.0.1:8000"
 
 
+def _live_identity_url() -> str:
+    if os.environ.get("IDENTITY_URL") and "identity:" not in os.environ.get("IDENTITY_URL", ""):
+        return os.environ["IDENTITY_URL"].rstrip("/")
+    if Path("/.dockerenv").exists():
+        return "http://identity:8008"
+    return "http://127.0.0.1:8008"
+
+
+async def _live_access_token() -> str:
+    email = f"stream-{uuid4().hex[:10]}@test.com"
+    password = "verify123"
+    identity = _live_identity_url()
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        register = await client.post(
+            f"{identity}/auth/register",
+            json={"email": email, "password": password, "full_name": "Stream Test"},
+        )
+        assert register.status_code in (200, 201), register.text[:200]
+        login = await client.post(
+            f"{identity}/auth/login",
+            json={"email": email, "password": password},
+        )
+        assert login.status_code == 200, login.text[:200]
+        token = login.json().get("access_token")
+        assert token
+        return str(token)
+
+
 @pytest.mark.integration_llm
 @pytest.mark.skipif(
     not settings.deepseek_api_key or "replace-me" in settings.deepseek_api_key,
@@ -225,6 +255,7 @@ def _live_gateway_url() -> str:
 async def test_recommend_stream_real_llm() -> None:
     timeout = httpx.Timeout(15.0)
     events: list[tuple[str, dict[str, Any]]] = []
+    token = await _live_access_token()
     async with httpx.AsyncClient(timeout=timeout) as client:
         async with client.stream(
             "GET",
@@ -233,6 +264,7 @@ async def test_recommend_stream_real_llm() -> None:
                 "patient_id": "00000000-0000-0000-0000-000000000001",
                 "text": "кашель 3 дня, температура 38.5",
             },
+            headers={"Authorization": f"Bearer {token}"},
         ) as response:
             assert response.status_code == 200
             lines: list[str] = []

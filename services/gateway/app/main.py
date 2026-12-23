@@ -7,16 +7,18 @@ from uuid import UUID, uuid4
 
 import httpx
 import structlog
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import Depends, FastAPI, HTTPException, Query
 from pydantic import BaseModel
 from sse_starlette.sse import EventSourceResponse
 
+from services.gateway.app.auth_dep import get_current_user
 from services.gateway.app.graph import graph, initial_state
 from shared.clients import make_client
 from shared.logging import RequestLoggingMiddleware, configure_logging
 from shared.schemas import (
     AuditEventIn,
     ClinicalFact,
+    CurrentUser,
     ExtractionRequest,
     ExtractionResult,
     HealthStatus,
@@ -93,12 +95,15 @@ def recommendation_from_state(
 
 async def emit_audit(patient_id: str, state: dict[str, Any]) -> None:
     """Пишет recommendation_completed; сбой audit не должен ломать ответ клиенту."""
+    actor_id = str(state.get("actor_id") or "anonymous")
+    actor_email = str(state.get("actor_email") or "")
     event = AuditEventIn(
-        actor_id="system",
+        actor_id=actor_id,
         service="gateway",
         action="recommendation_completed",
         payload={
             "patient_id": patient_id,
+            "email": actor_email,
             "events": list(state.get("events") or []),
             "facts_count": len(state.get("facts") or []),
             "hits_count": len(state.get("rule_hits") or []),
@@ -139,8 +144,10 @@ async def health() -> HealthStatus:
 async def recommend_legacy(
     patient_id: UUID = Query(...),
     text: str = Query(...),
+    user: CurrentUser = Depends(get_current_user),
 ) -> Recommendation:
     """Старая ручная оркестрация extraction → rules, оставлена для сравнения."""
+    log.info("recommend_legacy", user_id=user.user_id)
     extract_result = await _call(
         app.state.extraction,
         "/extract",
@@ -164,14 +171,25 @@ async def recommend_legacy(
 
 
 @app.post("/recommend", response_model=Recommendation)
-async def recommend(body: RecommendationRequest) -> Recommendation:
-    state_in = initial_state(body.patient_id, body.text)
+async def recommend(
+    body: RecommendationRequest,
+    user: CurrentUser = Depends(get_current_user),
+) -> Recommendation:
+    log.info("recommend", user_id=user.user_id)
+    state_in = initial_state(
+        body.patient_id,
+        body.text,
+        actor_id=user.user_id,
+        actor_email=user.email,
+    )
     config = _thread_config(body.patient_id)
     try:
         final_state = await graph.ainvoke(state_in, config=config)
     except (httpx.HTTPError, ValueError) as exc:
         raise HTTPException(502, f"Recommendation graph failed: {exc!r}") from exc
     recommendation = recommendation_from_state(final_state)
+    final_state["actor_id"] = user.user_id
+    final_state["actor_email"] = user.email
     await emit_audit(str(body.patient_id), final_state)
     return recommendation
 
@@ -180,10 +198,20 @@ async def recommend(body: RecommendationRequest) -> Recommendation:
 async def recommend_stream(
     patient_id: UUID = Query(...),
     text: str = Query(...),
+    user: CurrentUser = Depends(get_current_user),
 ) -> EventSourceResponse:
+    log.info("recommend_stream", user_id=user.user_id)
+    actor_id = user.user_id
+    actor_email = user.email
+
     async def event_stream() -> AsyncIterator[dict[str, str]]:
         request_id = uuid4()
-        state_in = initial_state(patient_id, text)
+        state_in = initial_state(
+            patient_id,
+            text,
+            actor_id=actor_id,
+            actor_email=actor_email,
+        )
         config = _thread_config(patient_id, emit_tokens=True)
         merged: dict[str, Any] = dict(state_in)
         generate_step_sent = False
@@ -234,6 +262,8 @@ async def recommend_stream(
             if usage is None and isinstance(merged.get("usage"), dict):
                 usage = merged.get("usage")
             merged["usage"] = usage
+            merged["actor_id"] = actor_id
+            merged["actor_email"] = actor_email
 
             recommendation = recommendation_from_state(merged, request_id=request_id)
             await emit_audit(str(patient_id), merged)

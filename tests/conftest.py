@@ -1,6 +1,8 @@
 import os
+from datetime import datetime, timedelta, timezone
 
 import pytest
+from jose import jwt
 
 # Settings() требует URL соседних сервисов; без .env (CI) подставляем заглушки.
 # Реальные переменные окружения и .env имеют приоритет (setdefault их не трогает).
@@ -18,6 +20,33 @@ _REQUIRED_ENV = {
 }
 for _name, _value in _REQUIRED_ENV.items():
     os.environ.setdefault(_name, _value)
+
+
+def make_access_token(
+    user_id: str = "user-1",
+    email: str = "user@test.com",
+    *,
+    secret: str | None = None,
+    ttl_hours: int = 1,
+) -> str:
+    from shared.settings import settings
+
+    now = datetime.now(timezone.utc)
+    payload = {
+        "sub": user_id,
+        "user_id": user_id,
+        "email": email,
+        "iat": now,
+        "exp": now + timedelta(hours=ttl_hours),
+    }
+    return jwt.encode(payload, secret or settings.jwt_secret, algorithm="HS256")
+
+
+def auth_headers(
+    user_id: str = "user-1",
+    email: str = "user@test.com",
+) -> dict[str, str]:
+    return {"Authorization": f"Bearer {make_access_token(user_id, email)}"}
 
 
 @pytest.fixture

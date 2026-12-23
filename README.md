@@ -175,6 +175,47 @@ Gateway собирает рекомендацию узлом `node_generate`. Р
   ключ DeepSeek. Проверка: `curl $LLM_BASE_URL/models -H "Authorization: Bearer $DEEPSEEK_API_KEY"`.
 - В логах gateway нет API-ключа и заголовка `Authorization`.
 
+## Authentication (phase 6b)
+
+`POST /recommend` и `GET /recommend/stream` (а также legacy `GET /recommend`) требуют JWT.
+`GET /health` открыт — его используют мониторинг и `scripts/verify.py`.
+
+| Переменная | По умолчанию | Назначение |
+|---|---|---|
+| `AUTH_REQUIRED` | `true` | `true` — без валидного Bearer gateway отвечает 401; `false` — локальная отладка без логина, actor=`anonymous` |
+| `JWT_SECRET` | `dev-secret` / значение из `.env` | общий секрет identity и gateway |
+
+- Identity выдаёт JWT HS256: claims `sub` (user_id), `email`, `iat`, `exp` (24 часа). Секрет — `JWT_SECRET`.
+- Gateway проверяет подпись **локально** (`services/gateway/app/auth_dep.py`) и не ходит в identity на каждый `/recommend`. Так запрос не зависит от доступности identity.
+- В audit событие `recommendation_completed` пишет `actor_id` = `user_id` из токена и `email` в payload.
+- Клиент при старте показывает экран входа. Токен хранится в системном keyring (`cdss` / `jwt`); если keyring недоступен — только в памяти процесса. Все вызовы `recommend` / stream / audit отправляют `Authorization`. Ответ 401 сбрасывает сессию и возвращает к логину.
+- Ручная проверка:
+
+```bash
+# без токена → 401
+curl -s -o /dev/null -w "%{http_code}\n" -X POST http://localhost:8000/recommend \
+  -H "Content-Type: application/json" \
+  --data-binary "{\"patient_id\":\"00000000-0000-0000-0000-000000000001\",\"text\":\"test\"}"
+
+# логин
+curl -s -X POST http://localhost:8008/auth/login \
+  -H "Content-Type: application/json" \
+  --data-binary "{\"email\":\"doctor@example.com\",\"password\":\"secret\"}"
+
+# с токеном → 200
+curl -s -o /dev/null -w "%{http_code}\n" -X POST http://localhost:8000/recommend \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer $TOKEN" \
+  --data-binary "{\"patient_id\":\"00000000-0000-0000-0000-000000000001\",\"text\":\"test\"}"
+```
+
+В PowerShell удобнее `curl.exe` и переменная `$TOKEN`.
+
+- Отладка без логина: `AUTH_REQUIRED=false` в `.env`, затем перезапуск gateway. `verify.py` при этом пропускает проверку 401 и всё равно пытается залогиниться.
+- `/docs` и `/openapi.json` в dev открыты. В prod закройте их на reverse proxy (basic auth / deny) или отключите.
+- Выход: кнопка «Выйти» удаляет токен из keyring и завершает приложение. Следующий запуск снова покажет экран входа.
+- В логах gateway пишется `user_id`, полный JWT не логируется.
+
 ## Клиент
 
 Десктоп-клиент запускается на хосте (не в Docker) из корня репозитория:
@@ -210,6 +251,7 @@ curl http://localhost:8008/health   # identity
 Состояние инфраструктуры: `docker compose ps` (postgres и qdrant должны быть `healthy`).
 
 Сквозная проверка всего стека (нужен запущенный `docker compose up`): `python scripts/verify.py`.
+При `AUTH_REQUIRED=true` скрипт проверяет 401 без токена, логинится и убеждается, что audit пишет `actor_id` пользователя.
 
 ### Тесты
 

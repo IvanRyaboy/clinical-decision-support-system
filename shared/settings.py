@@ -22,6 +22,7 @@ class Settings(BaseSettings):
     generate_mode: Literal["llm", "template"] = "llm"
     llm_timeout_seconds: int = 30
     jwt_secret: str = "dev-secret"
+    auth_required: bool = True
     log_level: str = "INFO"
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")

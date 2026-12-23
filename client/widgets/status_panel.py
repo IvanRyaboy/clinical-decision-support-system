@@ -38,6 +38,8 @@ class StatusPanel(QWidget):
         refresh_btn = QPushButton("Обновить")
         refresh_btn.clicked.connect(lambda: asyncio.create_task(self.refresh()))
         layout.addWidget(refresh_btn)
+        self.logout_btn = QPushButton("Выйти")
+        layout.addWidget(self.logout_btn)
 
         self._timer = QTimer(self)
         self._timer.setInterval(_REFRESH_MS)

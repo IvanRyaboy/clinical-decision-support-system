@@ -55,9 +55,17 @@ class RecommendationState(TypedDict):
     requires_review: bool
     events: list[str]
     usage: dict | None
+    actor_id: str
+    actor_email: str
 
 
-def initial_state(patient_id: str | UUID, text: str) -> RecommendationState:
+def initial_state(
+    patient_id: str | UUID,
+    text: str,
+    *,
+    actor_id: str = "anonymous",
+    actor_email: str = "",
+) -> RecommendationState:
     return {
         "patient_id": str(patient_id),
         "input_text": text,
@@ -68,6 +76,8 @@ def initial_state(patient_id: str | UUID, text: str) -> RecommendationState:
         "requires_review": False,
         "events": [],
         "usage": None,
+        "actor_id": actor_id,
+        "actor_email": actor_email,
     }
 
 
