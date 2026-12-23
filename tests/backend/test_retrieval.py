@@ -287,6 +287,36 @@ async def test_excluded_chunks_are_backfilled_beyond_top_k(
     assert [c["chunk_id"] for c in filtered.json()["chunks"]] == ["child"]
 
 
+@pytest.mark.usefixtures("fake_dense")
+async def test_exclude_text_terms(memory_client: AsyncQdrantClient, api: AsyncClient) -> None:
+    rows = [
+        ("crb", "Пневмония", "Пневмония CRB-65"),
+        ("abx", "Пневмония", "Пневмония antibiotics"),
+        ("cough", "Кашель", "Кашель у взрослых"),
+    ]
+    await store.ensure_collection(memory_client)
+    await store.upsert_chunks(
+        memory_client,
+        [{"id": i, "source": source, "text": text} for i, source, text in rows],
+    )
+    query = {"query": "пневмония кашель", "top_k": 3, "min_score_ratio": 0.0}
+    unfiltered = (await api.post("/search", json=query)).json()["chunks"]
+    assert {c["chunk_id"] for c in unfiltered} == {"crb", "abx", "cough"}
+    # Регистронезависимо.
+    filtered = await api.post("/search", json={**query, "exclude_text_terms": ["crb-65"]})
+    assert {c["chunk_id"] for c in filtered.json()["chunks"]} == {"abx", "cough"}
+
+
+def test_exclude_all_by_text_returns_empty(monkeypatch: pytest.MonkeyPatch) -> None:
+    log = MagicMock()
+    monkeypatch.setattr(retrieval_main, "log", log)
+    request = RetrievalRequest(query="запрос", exclude_text_terms=["текст"])
+    assert retrieval_main.filter_points(_points(1.0, 0.5), request) == []
+    log.info.assert_called_once_with(
+        "retrieval_all_excluded_by_text", top_k=5, exclude_text_terms=["текст"]
+    )
+
+
 def test_corpus_is_well_formed() -> None:
     chunks = load_chunks(DEFAULT_PATH)
     assert 15 <= len(chunks) <= 20

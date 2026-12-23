@@ -17,7 +17,8 @@ SERVICE = "ehr_connector"
 
 # Последний рубеж, если реестр не прочитался; штатный default лежит в patients.json.
 _FALLBACK_DEFAULT = {
-    "birth_date": "1980-01-01",
+    # Возраст неизвестного пациента не выдумываем: возможно, это ребёнок.
+    "birth_date": None,
     "gender": "unknown",
     "family_name": "Unknown",
     "given_name": "Patient",

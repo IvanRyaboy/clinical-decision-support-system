@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import re
 from datetime import date
 from typing import Annotated, Any, TypedDict
 from uuid import UUID
@@ -47,6 +48,21 @@ GENERATE_SYSTEM_PROMPT = (
     "source. Не ссылайся на фрагменты, не относящиеся к случаю. Если retrieved пуст — не "
     "ссылайся на источники и скажи, что рекомендации нет в базе. "
     "В конце добавь фразу «Требует проверки врачом». Не давай дозировки препаратов."
+    "\n\n═══ КЛИНИЧЕСКИЕ ШКАЛЫ И ВОЗРАСТ ═══\n"
+    "1. Ты НЕ вычисляешь клинические шкалы. CRB-65, CURB-65, PEWS, GCS, NEWS, qSOFA, APACHE "
+    "и любые другие score-системы НЕ должны упоминаться и вычисляться тобой самостоятельно.\n"
+    "2. Если шкала не упомянута в rule_hits (по rule_id или explanation) — НЕ упоминай её в "
+    "summary. Не ссылайся на retrieved chunks, содержащие шкалы, если соответствующего "
+    "rule_hit нет. «Не упоминать» значит не писать названия таких шкал вообще, в том числе "
+    "в оговорках о том, что шкала неприменима или не рассчитывалась.\n"
+    "3. Если patient.age < 18: НЕ упоминай CRB-65 и CURB-65 (они валидны только для взрослых). "
+    "Не вычисляй никаких score — pediatric-specific scores тоже не твоя работа.\n"
+    "4. Если patient.age == null: не упоминай шкалы, требующие возраст (CRB-65, CURB-65, PEWS). "
+    "Не делай выводов о тяжести по возрасту.\n"
+    "5. rule_hits — авторитетный источник клинических рекомендаций. Если правило сработало — "
+    "цитируй его explanation. Если правило НЕ сработало — не выводи соответствующее "
+    "предупреждение самостоятельно.\n"
+    "6. В конце summary всегда добавляй «Требует проверки врачом.»"
 )
 
 _RETRIEVED_TEXT_LIMIT = 500
@@ -59,6 +75,12 @@ _MIN_ABS_SCORE = 0.0
 _PEDIATRIC_EXCLUDE_TERMS = ("дет", "ребён", "ребен")
 _ADULT_EXCLUDE_TERMS = ("взросл",)
 _ADULT_AGE = 18
+# Чанки с этими шкалами в тексте не отдаются детям и пациентам с неизвестным возрастом.
+_ADULT_SCORE_TEXT_TERMS = ("CRB-65", "CRB65", "CURB-65", "CURB65", "PEWS")
+# Post-generation guard: новые шкалы добавлять сюда.
+SCORE_KEYWORDS = ("crb-65", "crb65", "curb-65", "curb65", "pews", "gcs", "news2", "qsofa")
+# LLM может написать «CRB–65» или «CRB 65» — сводим к «crb-65» перед поиском keywords.
+_CRB_SPELLING = re.compile(r"(c(?:u)?rb)[\s\u2010-\u2015\u2212]+65")
 
 
 # При добавлении нового параллельного узла: если он пишет в существующий ключ state
@@ -100,6 +122,7 @@ class RecommendationState(TypedDict):
     actor_email: str
     patient_age: int | None
     patient_sex: str | None
+    guard_triggered: bool
 
 
 def initial_state(
@@ -125,6 +148,8 @@ def initial_state(
         "actor_email": actor_email,
         "patient_age": None,
         "patient_sex": None,
+        # Сбрасывается на каждый запрос: checkpointer хранит state по patient_id.
+        "guard_triggered": False,
     }
 
 
@@ -253,6 +278,13 @@ def age_exclude_terms(patient_age: int | None) -> list[str]:
     return list(_PEDIATRIC_EXCLUDE_TERMS)
 
 
+def age_exclude_text_terms(patient_age: int | None) -> list[str]:
+    """Термины text: взрослые шкалы не отдаются ребёнку и при неизвестном возрасте."""
+    if patient_age is None or patient_age < _ADULT_AGE:
+        return list(_ADULT_SCORE_TEXT_TERMS)
+    return []
+
+
 async def node_retrieve(state: RecommendationState) -> dict[str, Any]:
     query = build_retrieval_query(state)
     if not query:
@@ -265,6 +297,7 @@ async def node_retrieve(state: RecommendationState) -> dict[str, Any]:
             min_score_ratio=_MIN_SCORE_RATIO,
             min_abs_score=_MIN_ABS_SCORE,
             exclude_source_terms=age_exclude_terms(state.get("patient_age")),
+            exclude_text_terms=age_exclude_text_terms(state.get("patient_age")),
         )
         payload = await _post_json(
             f"{settings.retrieval_url}/search",
@@ -312,6 +345,32 @@ def _deterministic_requires_review(facts: list[dict], hits: list[dict]) -> bool:
     return (not facts) or any(hit.get("severity") == "critical" for hit in hits)
 
 
+def _contains_hallucinated_score(summary: str, rule_hits: list[dict]) -> str | None:
+    """Упоминание клинической шкалы, не подтверждённой rule_hits.
+
+    Возвращает найденный keyword (для лога) или None, если всё в порядке.
+    """
+    text = _CRB_SPELLING.sub(r"\1-65", summary.lower())
+    rule_ids = [str(hit.get("rule_id") or "").lower().replace("-", "") for hit in rule_hits]
+    for keyword in SCORE_KEYWORDS:
+        if keyword not in text:
+            continue
+        normalized = keyword.replace("-", "")
+        if not any(normalized in rule_id for rule_id in rule_ids):
+            return keyword
+    return None
+
+
+def _guard_summary(state: RecommendationState, summary: str) -> str | None:
+    """Template вместо LLM-текста с неподтверждённой шкалой; None — текст можно отдавать."""
+    keyword = _contains_hallucinated_score(summary, state.get("rule_hits") or [])
+    if keyword is None:
+        return None
+    log.warning("llm_hallucinated_score", keyword=keyword, summary_preview=summary[:200])
+    fallback, _ = template_generate(state)
+    return fallback
+
+
 def build_generate_messages(state: RecommendationState) -> list[dict[str, str]]:
     facts_payload = [
         {
@@ -354,6 +413,7 @@ def build_generate_messages(state: RecommendationState) -> list[dict[str, str]]:
             }
         )
     user_payload = {
+        "patient": {"age": state.get("patient_age"), "sex": state.get("patient_sex")},
         "facts": facts_payload,
         "derived_facts": derived_payload,
         "rule_hits": hits_payload,
@@ -415,11 +475,13 @@ def _generate_result(
     summary: str,
     requires_review: bool,
     usage: dict | None,
+    guard_triggered: bool = False,
 ) -> dict[str, Any]:
     return {
         "summary": summary,
         "requires_review": requires_review,
         "usage": usage,
+        "guard_triggered": guard_triggered,
         "events": [*state.get("events", []), "generate"],
     }
 
@@ -449,28 +511,33 @@ async def node_generate(
     messages = build_generate_messages(state)
 
     if emit_tokens:
-        summary = ""
+        tokens: list[str] = []
         usage: dict | None = None
         _emit(writer, {"type": "generate_start"})
         try:
+            # Буферизация: токен нельзя отозвать, поэтому guard проверяет весь ответ до отправки.
             async for kind, value in stream_chat(messages):
                 if kind == "token":
-                    text = str(value)
-                    summary += text
-                    _emit(writer, {"type": "token", "text": text})
+                    tokens.append(str(value))
                 elif kind == "usage":
                     usage = value if isinstance(value, dict) else None
         except LLMError:
             log.exception("generate_stream_failed")
             raise
+        summary = "".join(tokens)
         if not summary.strip():
             summary, _ = template_generate(state)
-            requires_review = True
-            usage = None
             await _emit_text_tokens(writer, summary)
-            return _generate_result(state, summary, requires_review, usage)
+            return _generate_result(state, summary, True, None)
+        fallback = _guard_summary(state, summary)
+        guard_triggered = fallback is not None
+        if fallback is not None:
+            summary, requires_review, usage = fallback, True, None
+            tokens = [f"{word} " for word in fallback.split()]
+        for token in tokens:
+            _emit(writer, {"type": "token", "text": token})
         _emit(writer, {"type": "generate_done", "usage": usage})
-        return _generate_result(state, summary, requires_review, usage)
+        return _generate_result(state, summary, requires_review, usage, guard_triggered)
 
     try:
         summary, usage = await complete_chat(messages)
@@ -481,6 +548,9 @@ async def node_generate(
     if not str(summary).strip():
         summary, _ = template_generate(state)
         return _generate_result(state, summary, True, usage)
+    fallback = _guard_summary(state, summary)
+    if fallback is not None:
+        return _generate_result(state, fallback, True, None, True)
     return _generate_result(state, summary, requires_review, usage)
 
 

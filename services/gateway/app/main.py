@@ -304,6 +304,7 @@ async def recommend_stream(
                     "hits": list(merged.get("rule_hits") or []),
                     "patient_age": recommendation.patient_age,
                     "patient_sex": recommendation.patient_sex,
+                    "guard_triggered": bool(merged.get("guard_triggered")),
                 },
             )
         except Exception as exc:

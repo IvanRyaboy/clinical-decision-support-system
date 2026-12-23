@@ -318,6 +318,8 @@ async def test_retrieve_sends_threshold_and_age_filter(
     assert sent["search"]["min_score_ratio"] == 0.40
     assert sent["search"]["min_abs_score"] == 0.0
     assert sent["search"]["exclude_source_terms"] == excluded
+    is_child = excluded == ["взросл"]
+    assert ("CRB-65" in sent["search"]["exclude_text_terms"]) is is_child
 
 
 @pytest.mark.parametrize(("gender", "sex"), [("female", "female"), ("other", "unknown")])
@@ -352,6 +354,7 @@ async def test_recommend_survives_ehr_failure(
     assert body["rule_hits"]
     assert sent["evaluate"]["patient_age"] is None
     assert sent["search"]["exclude_source_terms"] == PEDIATRIC_EXCLUDED
+    assert "CRB-65" in sent["search"]["exclude_text_terms"]
 
 
 async def test_ehr_timeout_is_short_and_logged(
@@ -626,11 +629,69 @@ async def test_stream_llm_tokens_and_usage(
     tokens = [data.get("text") for name, data in events if name == "token"]
     assert tokens == ["Краткое ", "резюме."]
     done = events[-1][1]
+    assert done["guard_triggered"] is False
     assert done["usage"] == {
         "prompt_tokens": 11,
         "completion_tokens": 3,
         "total_tokens": 14,
     }
+
+
+HALLUCINATED = ["По шкале CRB", "-65 3 балла ", "— срочная госпитализация."]
+_USAGE = {"prompt_tokens": 11, "completion_tokens": 9, "total_tokens": 20}
+
+
+def _fake_llm(monkeypatch: pytest.MonkeyPatch, chunks: list[str]) -> None:
+    monkeypatch.setattr(settings, "generate_mode", "llm")
+    monkeypatch.setattr(settings, "deepseek_api_key", "sk-test-key")
+
+    async def fake_stream(messages: list[dict], temperature: float = 0.2):
+        for chunk in chunks:
+            yield ("token", chunk)
+        yield ("usage", _USAGE)
+
+    async def fake_complete(messages: list[dict], temperature: float = 0.2):
+        return "".join(chunks), _USAGE
+
+    monkeypatch.setattr("services.gateway.app.graph.stream_chat", fake_stream)
+    monkeypatch.setattr("services.gateway.app.graph.complete_chat", fake_complete)
+
+
+async def test_stream_guard_replaces_hallucinated_score(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Название шкалы разорвано между чанками: проверяется только склеенный ответ."""
+    _fake_llm(monkeypatch, HALLUCINATED)
+    events = await _read_stream(client)
+    _assert_stream_contract(events)
+    summary = "".join(str(data.get("text")) for name, data in events if name == "token")
+    assert "CRB" not in summary and "госпитализация" not in summary
+    assert "Обнаружено фактов:" in summary
+    done = events[-1][1]
+    assert done["guard_triggered"] is True
+    assert done["requires_review"] is True
+    assert done["usage"] is None
+
+
+async def test_recommend_guard_replaces_hallucinated_score(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _fake_llm(monkeypatch, HALLUCINATED)
+    body = await _recommend(client)
+    assert "CRB" not in body["summary"]
+    assert "Обнаружено фактов:" in body["summary"]
+    assert body["requires_review"] is True
+    assert body["usage"] is None
+
+
+async def test_guard_flag_does_not_leak_to_next_request(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """thread_id = patient_id: флаг прошлого запроса не должен переживать в checkpointer."""
+    _fake_llm(monkeypatch, HALLUCINATED)
+    assert (await _read_stream(client))[-1][1]["guard_triggered"] is True
+    monkeypatch.setattr(settings, "generate_mode", "template")
+    assert (await _read_stream(client))[-1][1]["guard_triggered"] is False
 
 
 def _live_gateway_url() -> str:

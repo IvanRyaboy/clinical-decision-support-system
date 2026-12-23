@@ -89,6 +89,25 @@ def filter_points(points: list[ScoredPoint], req: RetrievalRequest) -> list[Scor
                 exclude_terms=req.exclude_source_terms,
             )
             return []
+    after_source_exclude = len(points)
+
+    text_terms = [t.lower() for t in req.exclude_text_terms if t.strip()]
+    if text_terms:
+
+        def _text_hit(point: ScoredPoint) -> bool:
+            # Только для однозначных терминов (названия шкал): источник у чанка может быть
+            # нейтральным, а содержимое — не для этой возрастной группы.
+            text = str((point.payload or {}).get("text") or "").lower()
+            return any(term in text for term in text_terms)
+
+        points = [p for p in points if not _text_hit(p)]
+        if not points:
+            log.info(
+                "retrieval_all_excluded_by_text",
+                top_k=req.top_k,
+                exclude_text_terms=req.exclude_text_terms,
+            )
+            return []
 
     top_score = float(points[0].score)
     if top_score <= 0:
@@ -104,12 +123,14 @@ def filter_points(points: list[ScoredPoint], req: RetrievalRequest) -> list[Scor
     log.info(
         "retrieval_results",
         total_before=total_before,
-        after_exclude=len(points),
+        after_exclude=after_source_exclude,
+        after_text_exclude=len(points),
         after_threshold=len(kept),
         top_score=round(top_score, 4),
         cutoff=round(cutoff, 4),
         abs_min=req.min_abs_score,
         exclude_terms=req.exclude_source_terms,
+        exclude_text_terms=req.exclude_text_terms,
     )
     return kept
 

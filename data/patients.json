@@ -20,7 +20,7 @@
     }
   },
   "default": {
-    "birth_date": "1980-01-01",
+    "birth_date": null,
     "gender": "unknown",
     "family_name": "Unknown",
     "given_name": "Patient"

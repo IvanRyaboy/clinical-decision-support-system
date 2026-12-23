@@ -442,7 +442,7 @@ def check_rules_cases(token: str | None) -> None:
         assert checks.get("rules_count") == 17, checks
         listed = client.get("http://127.0.0.1:8002/rules")
         assert listed.status_code == 200, f"GET /rules -> {listed.status_code}: {listed.text[:200]}"
-        assert listed.json().get("ruleset_version") == "0.9.2", listed.json()
+        assert listed.json().get("ruleset_version") == "0.9.3", listed.json()
         rules = listed.json().get("rules") or []
         assert len(rules) == 17, f"GET /rules: ожидалось 17 правил, получено {len(rules)}"
 
@@ -577,7 +577,33 @@ def check_patient_context(token: str | None) -> None:
         sources = recommend(PATIENT_ID, "кашель 5 дней").get("sources") or []
         pediatric = [s for s in sources if "дет" in s.lower()]
         assert not pediatric, f"adult got pediatric sources: {pediatric}"
-    ok("age-based routing without lexical hints in the text")
+        ok("age-based routing without lexical hints in the text")
+
+        crb65_scores = {"pneumonia-crb65-score-1", "pneumonia-crb65-score-2-plus"}
+
+        # 14.5: score hallucination guard на ребёнке.
+        body = recommend(child, "диагноз пневмония, ЧДД 35, спутанность сознания, АД 85/50")
+        assert not crb65_scores & {h["rule_id"] for h in body["rule_hits"]}, body["rule_hits"]
+        summary = body["summary"].lower()
+        assert "crb-65" not in summary and "crb65" not in summary, (
+            f"child got CRB-65 in summary: {body['summary'][:300]}"
+        )
+        ok("child: no CRB-65 in summary")
+
+        # 14.6: неизвестный пациент — возраст None, CRB-65 не применяется.
+        body = recommend(
+            "99999999-9999-9999-9999-999999999999", "диагноз пневмония, ЧДД 35, АД 85/50"
+        )
+        assert body.get("patient_age") is None, body.get("patient_age")
+        assert not crb65_scores & {h["rule_id"] for h in body["rule_hits"]}, body["rule_hits"]
+        summary = body["summary"].lower()
+        assert "crb-65" not in summary and "crb65" not in summary, body["summary"][:300]
+        ok("unknown patient: no CRB-65 in summary, age=None")
+
+        # 14.7: регрессия — у взрослого CRB-65 работает.
+        body = recommend(PATIENT_ID, "диагноз пневмония, ЧДД 32")
+        assert "pneumonia-crb65-score-1" in {h["rule_id"] for h in body["rule_hits"]}
+        ok("adult regression: CRB-65 still fires")
 
 
 def main() -> int:

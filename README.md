@@ -170,10 +170,13 @@ Gateway собирает рекомендацию узлом `node_generate`. Р
   без этого поля (`usage` тогда может быть `null`).
 - SSE-контракт прежний: `step` / `token` / `done` / `error`. Событие `step generate` всегда
   уходит до первого `token`. В `done` дополнительно может быть `usage`.
-- Промпт generate содержит только факты, сработавшие правила и retrieved-фрагменты — без
-  исходного текста пациента и без дозировок. Модель просят закончить фразой
-  «Требует проверки врачом». Флаг `requires_review` считает код: пустые факты, правило
-  `critical` или fallback после ошибки LLM.
+- Промпт generate содержит только возраст и пол (`patient`), факты, сработавшие правила и
+  retrieved-фрагменты — без исходного текста пациента и без дозировок. Модель просят закончить
+  фразой «Требует проверки врачом». Флаг `requires_review` считает код: пустые факты, правило
+  `critical`, fallback после ошибки LLM или срабатывание guard (см. «Защита от LLM-вычисления
+  шкал»).
+- Стрим буферизуется: `token`-события уходят после того, как LLM закончила ответ и guard его
+  проверил. В `done` есть `guard_triggered`.
 - Прокси Azati: `LLM_BASE_URL=https://llm.azati.ai/v1`, ключ в `DEEPSEEK_API_KEY` — от прокси.
   Для прямого DeepSeek: `https://api.deepseek.com/v1` (или base, который требует провайдер) и
   ключ DeepSeek. Проверка: `curl $LLM_BASE_URL/models -H "Authorization: Bearer $DEEPSEEK_API_KEY"`.
@@ -209,7 +212,8 @@ docker compose run --rm retrieval python scripts/ingest_guidelines.py
 - **Fusion:** RRF (Qdrant Query API). `score` — ранговый, это не вероятность и не степень
   релевантности.
 - **Порядок фильтрации:** из Qdrant берётся `top_k * 5` кандидатов (prefetch обеих ветвей и
-  итоговый limit) → `exclude_source_terms` → порог релевантности → не больше `top_k`.
+  итоговый limit) → `exclude_source_terms` → `exclude_text_terms` → порог релевантности →
+  не больше `top_k`.
 - **Reranker** не используется; добавим, если порога релевантности (ниже) не хватит.
 - Модели кэшируются в томе `hf_cache`. Первый старт retrieval скачивает их (нужен интернет);
   до конца загрузки (`"event": "models_loaded"` в логах) поиск может не уложиться в таймаут
@@ -234,8 +238,12 @@ docker compose run --rm retrieval python scripts/ingest_guidelines.py
   В фазе 10 заменить на metadata-фильтр `population`. Проверяется только `source`: в `text`
   подстрока `дет` есть в «будет», «свидетельствует», «противопоказан детям». Чанк с нейтральным
   названием источника не отсекается.
+- `exclude_text_terms`: регистронезависимое исключение по `text`, только для однозначных названий
+  шкал (см. «Защита от LLM-вычисления шкал»). Если исключено всё, в логах
+  `"event": "retrieval_all_excluded_by_text"`.
 - Как подобрать: смотрите `"event": "retrieval_results"` в логах retrieval (`total_before`,
-  `after_exclude`, `after_threshold`, `top_score`, `cutoff`, `exclude_terms`) на 5–10 запросах.
+  `after_exclude`, `after_text_exclude`, `after_threshold`, `top_score`, `cutoff`,
+  `exclude_terms`, `exclude_text_terms`) на 5–10 запросах.
 
 ### Pipeline
 
@@ -309,7 +317,7 @@ Invoke-RestMethod -Method Post http://127.0.0.1:8003/search -ContentType 'applic
 | `pneumonia-crb65-score-1` | warning | пневмония + возраст ≥ 18 + ровно 1 компонент CRB-65, priority 12 | Синтетическая сводка CDSS: Пневмония |
 | `pneumonia-crb65-score-2-plus` | critical | пневмония + возраст ≥ 18 + 2 и более компонентов CRB-65, priority 5 | Синтетическая сводка CDSS: Пневмония |
 
-Всего 17 правил, `ruleset_version` 0.9.2.
+Всего 17 правил, `ruleset_version` 0.9.3.
 
 Проверка: `GET http://127.0.0.1:8002/health` (`ruleset_loaded`, `rules_count=17`), `GET http://127.0.0.1:8002/rules`. Если rules-сервис недоступен, `/recommend` отвечает 200 с пустыми `rule_hits`.
 
@@ -391,8 +399,8 @@ Invoke-RestMethod -Method Post http://127.0.0.1:8003/search -ContentType 'applic
 | `…000000000002` | 2015-01-01 | male | ребёнок |
 | `…000000000003` | 1950-01-01 | female | пожилой |
 
-- Неизвестный `patient_id` получает `default` (1980-01-01, `unknown`): ответ 200 и warning
-  `patient_not_found_default`.
+- Неизвестный `patient_id` получает `default` (`birth_date: null`, `unknown`): ответ 200 без
+  `birthDate`, `patient_age` = None и warning `patient_not_found_default`.
 - `ehr_connector` `GET /patient/{id}` возвращает FHIR Patient с `birthDate` и `gender`.
   Реестр читается при старте (`PATIENTS_PATH`); после правки файла —
   `docker compose restart ehr_connector`. `/health`: `checks.patients_loaded`, `checks.count`.
@@ -417,14 +425,43 @@ Invoke-RestMethod -Method Post http://127.0.0.1:8003/search -ContentType 'applic
   подходящим по возрасту и нейтральным источникам, а запас `top_k * 5` позволяет им подняться
   на место исключённых.
 
+### Защита от LLM-вычисления шкал (v0.8.2)
+
+- Generation prompt получает `patient.age`; system prompt запрещает вычислять и упоминать
+  CRB-65, CURB-65, PEWS, GCS и т. д., если их нет в `rule_hits`.
+- Retrieval: при `patient_age < 18` или None чанки с CRB-65/CURB-65/PEWS в тексте исключаются
+  (`exclude_text_terms`). Взрослым они доступны.
+- Post-generation guard: ответ LLM проверяется на шкалы, не подтверждённые `rule_id` из
+  `rule_hits`. При срабатывании `summary` заменяется на `template_generate`,
+  `requires_review=true`, `usage=null`, в логе warning `llm_hallucinated_score`, в SSE `done` —
+  `guard_triggered: true`.
+- Default patient: `birth_date: null` для неизвестных `patient_id` и при нечитаемом реестре.
+  Возрастные правила не срабатывают, чанки про CRB-65 исключены.
+- Тексты `pneumonia-antibiotics-info` и `fever-cough-workup-info` не называют шкалу.
+
+Ограничения:
+
+- При неизвестном возрасте врач не получает CRB-65. Отдельного предупреждения об этом нет:
+  в ответе и в audit виден только `patient_age: null`.
+- `token`-события приходят после завершения ответа LLM, «живого» стрима нет.
+- Guard знает только список `SCORE_KEYWORDS` (CRB-65, CURB-65, PEWS, GCS, NEWS2, qSOFA) в
+  латинском написании; APACHE, NEWS без «2» и «шкала Глазго» словами он не ловит.
+- Guard проверяет названия шкал, а не выводы. Текст «показана срочная госпитализация» без
+  названия шкалы он пропустит.
+- Чанк `pneumonia-hosp-001` со взрослыми порогами (ЧДД ≥ 30) названия шкалы не содержит и
+  по-прежнему доступен ребёнку; решение — `population`-тег (фаза 10c).
+- Взрослому с пневмонией и 0 компонентов CRB-65 упоминание шкалы в `summary` тоже приведёт к
+  замене на template: hit'а `crb65` нет.
+
 ### Ограничения фазы 9
 
 - CRB-65 в фазе 9 был частичным (возраст и АД); закрыто в фазе 10b.
 - Возраст берётся только из EHR. Возраст из текста («мальчик 5 лет») не извлекается, поэтому при
-  взрослом или неизвестном `patient_id` пациент считается взрослым. Ограничение 7.x закрыто лишь
-  для пациентов, заведённых в реестре.
+  неизвестном `patient_id` возраст — None. Ограничение 7.x закрыто лишь для пациентов,
+  заведённых в реестре.
 - При недоступности `ehr_connector` возраст `None`: возрастные правила не срабатывают, retrieval
-  работает как для взрослого (в том числе для ребёнка). Таймаут EHR 2 с идёт параллельно с
+  по `source` работает как для взрослого (в том числе для ребёнка), но чанки с названиями шкал
+  исключаются. Таймаут EHR 2 с идёт параллельно с
   extraction, поэтому degraded median `/recommend` ~5.0 с (было 7.0 с), max ~7–8 с; при
   работающем сервисе медиана ~4.2 с (разброс — LLM).
 - Ребёнок может не получить детский источник, если в корпусе его нет по теме или запрос лексически
@@ -441,16 +478,8 @@ Invoke-RestMethod -Method Post http://127.0.0.1:8003/search -ContentType 'applic
 
 - Только CRB-65; CURB-65 (urea) не учитывается.
 - Педиатрическая пневмония: из правил пневмонии срабатывает только общий
-  `pneumonia-antibiotics-info`; педиатрические шкалы не реализованы. Текст этого правила и
-  `fever-cough-workup-info` всё ещё предлагает «оценить CRB-65», в том числе для ребёнка.
-- **Ограничение по возрасту действует только на правила, но не на текст `summary`.** Generate не
-  получает `patient_age`, а retrieval отдаёт и ребёнку фрагмент про CRB-65 (название источника
-  нейтральное). Поэтому LLM может сама посчитать CRB-65 и написать «срочная госпитализация» для
-  ребёнка или при недоступном EHR (наблюдалось на пациенте 11 лет).
-- CRB-65 при недоступном EHR не применяется, и `rule_hits` об этом отдельно не сообщают.
-- Возрастная защита не действует, если EHR отдаёт возраст по умолчанию: неизвестный `patient_id`
-  (и любой пациент при нечитаемом `data/patients.json`) получает `default` 1980-01-01 и считается
-  взрослым.
+  `pneumonia-antibiotics-info`; педиатрические шкалы не реализованы.
+- CRB-65 при неизвестном возрасте не применяется, и `rule_hits` об этом отдельно не сообщают.
 - `respiratory_rate` извлекается только при явном числе в тексте; «одышка» — это `dyspnea`.
 - `confusion` — бинарный факт; степень нарушения сознания (шкала Глазго) не извлекается.
 - Неизмеренный показатель не отличается от нормального: балл 0 или 1 при отсутствии ЧДД, АД или
@@ -592,6 +621,8 @@ Docker Desktop на Windows пробрасывает порты только н�
   правила вместо 3 частичных); 17 правил, ruleset 0.9.1.
 - v0.8.1 — fix: CRB-65 только для взрослых (`patient_age` ≥ 18), компоненты только при пневмонии;
   тест параллельности проверяет перекрытие интервалов, а не абсолютное время; ruleset 0.9.2.
+- v0.8.2 — защита от LLM-вычисления шкал: возраст в промпте, `exclude_text_terms`,
+  post-generation guard с буферизацией стрима, default patient без `birth_date`; ruleset 0.9.3.
 
 ## Структура проекта
 

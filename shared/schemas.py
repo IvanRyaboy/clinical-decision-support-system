@@ -79,6 +79,9 @@ class RetrievalRequest(BaseModel):
     min_abs_score: float = 0.0
     # Чанки с любым из этих терминов в source отбрасываются (text не проверяется).
     exclude_source_terms: list[str] = []
+    # Термины для исключения по содержимому text (не source). Например ["CRB-65"] —
+    # отсекает chunks, где в тексте упоминается CRB-65. Регистронезависимо.
+    exclude_text_terms: list[str] = []
 
 
 class RetrievalChunk(BaseModel):

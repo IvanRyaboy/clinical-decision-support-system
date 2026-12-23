@@ -51,7 +51,7 @@ def test_unknown_patient_gets_default_with_warning(
     patient_id = str(uuid4())
     body = _get(client, patient_id)
     assert body["id"] == patient_id
-    assert body["birthDate"] == "1980-01-01"
+    assert body.get("birthDate") is None
     assert body["gender"] == "unknown"
     log.warning.assert_called_once_with("patient_not_found_default", patient_id=patient_id)
 
@@ -78,4 +78,6 @@ def test_broken_registry_degrades_to_default(
         health = client.get("/health").json()
         assert health["status"] == "degraded"
         assert health["checks"] == {"patients_loaded": False, "count": 0}
-        assert _get(client, ADULT)["gender"] == "unknown"
+        body = _get(client, ADULT)
+        assert body["gender"] == "unknown"
+        assert body.get("birthDate") is None
