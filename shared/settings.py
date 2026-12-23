@@ -1,3 +1,5 @@
+from typing import Literal
+
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -12,11 +14,12 @@ class Settings(BaseSettings):
     audit_url: str
     policy_url: str
     identity_url: str
-    llm_provider: str = "deepseek"
-    llm_base_url: str = "https://llm.azati.ai/v1"
     deepseek_api_key: str = ""
-    openai_api_key: str = ""
-    llm_model: str = "Azati Fast"
+    llm_provider: Literal["deepseek"] = "deepseek"
+    llm_model: str = "deepseek-flash"
+    llm_base_url: str = "https://api.deepseek.com"
+    extraction_mode: Literal["stub", "llm"] = "stub"
+    llm_timeout_seconds: int = 30
     jwt_secret: str = "dev-secret"
     log_level: str = "INFO"
 

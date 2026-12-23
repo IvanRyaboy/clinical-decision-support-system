@@ -1,7 +1,10 @@
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 
+from services.extraction.app.agent import LLMError, extract_facts
+from services.extraction.app.canonical import apply_canonicalization
 from shared.logging import RequestLoggingMiddleware, configure_logging
 from shared.schemas import ClinicalFact, ExtractionRequest, ExtractionResult, HealthStatus
+from shared.settings import settings
 
 SERVICE = "extraction"
 
@@ -12,12 +15,18 @@ app.add_middleware(RequestLoggingMiddleware, service=SERVICE)
 
 @app.get("/health", response_model=HealthStatus)
 async def health() -> HealthStatus:
+    if settings.extraction_mode == "llm":
+        key_ok = bool(settings.deepseek_api_key)
+        return HealthStatus(
+            service=SERVICE,
+            status="ok" if key_ok else "degraded",
+            checks={"deepseek_key": key_ok},
+        )
     return HealthStatus(service=SERVICE, status="ok", checks={})
 
 
-@app.post("/extract", response_model=ExtractionResult)
-async def extract(body: ExtractionRequest) -> ExtractionResult:
-    # Заглушка: реальная LLM подключается на следующих фазах.
+def _stub_result() -> ExtractionResult:
+    # Режим для dev без API-ключа: фиксированные факты.
     return ExtractionResult(
         facts=[
             ClinicalFact(
@@ -32,4 +41,23 @@ async def extract(body: ExtractionRequest) -> ExtractionResult:
             ),
         ],
         model="stub-extraction",
+        mode="stub",
+        usage=None,
     )
+
+
+@app.post("/extract", response_model=ExtractionResult)
+async def extract(body: ExtractionRequest) -> ExtractionResult:
+    if settings.extraction_mode == "stub":
+        result = _stub_result()
+        result.facts = apply_canonicalization(result.facts)
+        return result
+
+    if not settings.deepseek_api_key:
+        raise HTTPException(status_code=503, detail="DEEPSEEK_API_KEY not configured")
+    try:
+        facts, usage = await extract_facts(body.text)
+    except LLMError as e:
+        raise HTTPException(status_code=502, detail=str(e)) from e
+    facts = apply_canonicalization(facts)
+    return ExtractionResult(facts=facts, model=settings.llm_model, mode="llm", usage=usage)

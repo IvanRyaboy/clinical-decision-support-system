@@ -1,0 +1,5 @@
+{"text": "кашель 3 дня, температура 38.5", "expected_min_facts": 1, "expected_canonical": ["cough", "body_temperature"]}
+{"text": "нет кашля, жалоб нет", "expected_min_facts": 1, "expected_canonical": ["cough"]}
+{"text": "принимает парацетамол 500 мг 3 раза в день", "expected_min_facts": 1, "expected_canonical": ["paracetamol"]}
+{"text": "АД 120/80, ЧСС 72", "expected_min_facts": 2, "expected_canonical": ["blood_pressure", "heart_rate"]}
+{"text": "здоров, жалоб нет", "expected_min_facts": 0, "expected_canonical": []}

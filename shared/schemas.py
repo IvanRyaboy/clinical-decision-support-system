@@ -21,6 +21,14 @@ class ClinicalFact(BaseModel):
     confidence: float = Field(ge=0.0, le=1.0, default=0.5)
     code: str | None = None
     code_system: str | None = None
+    # Позиция evidence_quote в исходном тексте: [start, end). Заполняет extraction, не LLM.
+    source_span: tuple[int, int] | None = None
+    # Три поля ниже заполняет канонизация extraction (canonical.py), значения от LLM затираются.
+    id: str | None = None
+    # Имя для логики (правила); entity остаётся как есть для трассировки.
+    canonical_entity: str | None = None
+    # id основного факта, если этот факт — дубль.
+    duplicate_of: str | None = None
 
 
 class ExtractionRequest(BaseModel):
@@ -32,6 +40,9 @@ class ExtractionResult(BaseModel):
     request_id: UUID = Field(default_factory=uuid4)
     facts: list[ClinicalFact] = []
     model: str = "stub"
+    # {"prompt_tokens": int, "completion_tokens": int, "total_tokens": int}; None для stub.
+    usage: dict | None = None
+    mode: Literal["stub", "llm"] = "stub"
 
 
 class RuleHit(BaseModel):

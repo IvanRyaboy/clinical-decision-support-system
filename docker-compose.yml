@@ -100,16 +100,6 @@ services:
     ports:
       - "8008:8008"
 
-  ollama:
-    image: ollama/ollama:latest
-    profiles: ["local-llm"]
-    ports:
-      - "11434:11434"
-    volumes:
-      - ollama_data:/root/.ollama
-    restart: unless-stopped
-
 volumes:
   postgres_data:
   qdrant_data:
-  ollama_data:

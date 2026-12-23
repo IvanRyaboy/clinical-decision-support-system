@@ -28,6 +28,9 @@ dependencies = [
     "langgraph>=0.2.40",
     "langchain>=0.3.5",
     "langchain-openai>=0.2.5",
+    # 0.x не ставится рядом с актуальным opentelemetry-api (нужен fastapi): нет opentelemetry._events.
+    # Код проверен на 1.107.x (OpenAIChatModel, input_tokens/output_tokens).
+    "pydantic-ai>=1.0,<2.0",
 ]
 
 [project.optional-dependencies]
@@ -57,3 +60,9 @@ ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+# Реальные вызовы LLM — только по явному запросу: pytest -m integration_llm
+addopts = "-m 'not integration_llm'"
+markers = [
+    "integration_llm: реальный вызов LLM (нужен DEEPSEEK_API_KEY; по умолчанию отключён)",
+]

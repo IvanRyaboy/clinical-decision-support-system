@@ -25,7 +25,123 @@ docker compose run --rm gateway alembic upgrade head
 Без них `audit` и `identity` не смогут работать с таблицами (`/health` у них покажет `ok` и без таблиц —
 проверяется только `SELECT 1`).
 
-Локальная LLM (опционально): `docker compose --profile local-llm up -d`.
+## Extraction: stub vs DeepSeek
+
+Сервис `extraction` (`:8001`) работает в одном из двух режимов, переключатель — `EXTRACTION_MODE`:
+
+- **`stub`** (по умолчанию) — два захардкоженных факта, модель `stub-extraction`. Работает без
+  API-ключа, нужен для dev.
+- **`llm`** — реальное извлечение фактов моделью через DeepSeek API.
+
+Включить LLM-режим: в `.env` задать `DEEPSEEK_API_KEY=sk-...` и `EXTRACTION_MODE=llm`, затем
+`docker compose up -d extraction`. Если образ собран до появления `pydantic-ai`
+(в логах `No module named 'pydantic_ai'`) — сначала `docker compose build extraction`.
+
+| Переменная | По умолчанию | Назначение |
+|---|---|---|
+| `DEEPSEEK_API_KEY` | — | ключ API (обязателен в режиме `llm`) |
+| `LLM_MODEL` | `deepseek-flash` | имя модели |
+| `LLM_BASE_URL` | `https://api.deepseek.com` | endpoint OpenAI-совместимого API |
+| `LLM_TIMEOUT_SECONDS` | `30` | общий лимит на вызов модели |
+| `EXTRACTION_MODE` | `stub` | `stub` или `llm` |
+
+- **Локальные LLM (Ollama, llama.cpp, vLLM) не используются** — все вызовы идут в облако
+  (см. «LLM provider»).
+- Реализация — `pydantic-ai` (`services/extraction/app/agent.py`): ответ модели валидируется по
+  схеме `FactList`; `code`/`code_system` извлекатель не заполняет (это работа terminology),
+  `source_span` вычисляется по `evidence_quote`, а не берётся у модели.
+- **Thinking mode отключён.** У deepseek-flash он включён по умолчанию, а structured output через
+  tool-calling в нём нестабилен (модель отвечает прозой, pydantic-ai уходит в retry). Рабочий
+  способ — `ModelSettings(extra_body={"thinking": {"type": "disabled"}})`: pydantic-ai передаёт
+  `extra_body` в тело запроса как есть. Унифицированный `ModelSettings(thinking=False)` не
+  подходит — он превращается в `reasoning_effort="none"`. Проверка: `python scripts/smoke_llm.py`
+  (на локальной заглушке, без ключа) и `python scripts/smoke_llm.py --real` (3 реальных вызова;
+  каждый должен сделать ровно один запрос к модели, `requests=1`).
+- `DeepSeekProvider` из pydantic-ai не принимает `base_url`, поэтому используется `OpenAIProvider`
+  с профилем модели DeepSeek — так `LLM_BASE_URL` работает (например, для прокси-шлюза).
+- Коды ответа в режиме `llm`: пустой `DEEPSEEK_API_KEY` → `503`; ошибка/таймаут провайдера
+  (в т.ч. неверный ключ) → `502` с текстом ошибки; gateway на оба случая отвечает 5xx.
+  `/health` без ключа: `status="degraded"`, `checks.deepseek_key=false`.
+- Цена (ориентировочно): ~1–2 ¥ за 1M входных и 4–8 ¥ за 1M выходных токенов. Расход виден в поле
+  `usage` ответа `/extract`.
+- Известные ограничения: ответы модели недетерминированы (`temperature=0` снижает, но не
+  исключает разброс); при пустом тексте фактов нет и модель не вызывается (это корректно);
+  текст пациента уходит во внешнее облако без маскирования PII (маскирование — отдельная фаза).
+
+## LLM provider + canonical entities
+
+### LLM provider
+
+- По умолчанию в `.env.example`: `LLM_BASE_URL=https://api.deepseek.com` (прямой DeepSeek API).
+- **Сейчас в рабочем `.env` используется прокси** `LLM_BASE_URL=https://llm.azati.ai/v1`:
+  прокси Azati, ключ в `DEEPSEEK_API_KEY` — **от прокси, не от DeepSeek**. Текст пациента в этом
+  случае проходит через прокси.
+- Проверить ключ: запрос списка моделей должен вернуть `200`. Переменные из `.env` в shell сами не
+  попадают — задайте их перед вызовом.
+
+```bash
+curl -i "$LLM_BASE_URL/models" -H "Authorization: Bearer $DEEPSEEK_API_KEY"
+```
+
+```powershell
+curl.exe -i "$env:LLM_BASE_URL/models" -H "Authorization: Bearer $env:DEEPSEEK_API_KEY"
+```
+
+### Canonical entities
+
+**Проблема.** LLM называет одно и то же по-разному («АД» / «артериальное давление»), а один факт
+может вернуть дважды под разными именами.
+
+**Решение.** Постобработка `services/extraction/app/canonical.py` (в режимах `stub` и `llm`):
+
+- `entity` — имя как вернул экстрактор (в нижнем регистре), только для трассировки;
+- `canonical_entity` — имя из alias-словаря `CANONICAL_MAP`, для логики;
+- `id` — идентификатор факта в пределах ответа;
+- `duplicate_of` — `id` основного факта. Дубль — совпадение `canonical_entity`, `source_span` и
+  `assertion_status`; основным остаётся факт с большей `confidence`. Дубли **не удаляются** из
+  ответа.
+
+**Правила (фаза 8) ДОЛЖНЫ писаться на `canonical_entity`, НЕ на `entity`**, и пропускать факты с
+`duplicate_of != null`.
+
+| canonical_entity | raw aliases |
+|---|---|
+| `cough` | кашель |
+| `fever` | лихорадка, повышенная температура |
+| `headache` | головная боль |
+| `dyspnea` | одышка |
+| `chest_pain` | боль в груди |
+| `nausea` | тошнота |
+| `vomiting` | рвота |
+| `blood_pressure` | ад, артериальное давление, давление |
+| `heart_rate` | чсс, пульс, частота сердечных сокращений |
+| `body_temperature` | температура, температура тела |
+| `oxygen_saturation` | spo2, сатурация |
+| `respiratory_rate` | чдд |
+| `hemoglobin` | гемоглобин, hgb |
+| `creatinine` | креатинин |
+| `esr` | соэ |
+| `wbc` | лейкоциты, wbc |
+| `paracetamol` | парацетамол |
+| `ibuprofen` | ибупрофен |
+| `aspirin` | аспирин, ацетилсалициловая кислота |
+| `uri` | орви |
+| `pneumonia` | пневмония |
+| `hypertension` | гипертоническая болезнь, гипертония |
+
+**Новое непокрытое имя** проходит как есть (нормализованным), а в логах extraction появляется
+`"event": "unknown_entity"`: `docker compose logs extraction | grep unknown_entity`
+(PowerShell: `... | Select-String unknown_entity`). Добавьте алиас в `CANONICAL_MAP` и в таблицу выше.
+
+**Ограничения:**
+
+- `fever` (симптом) и `body_temperature` (витальный показатель) — разные сущности и не
+  объединяются. На «температура 38.5» модель возвращает только `body_temperature`, поэтому
+  **правила фазы 8 должны выводить лихорадку из значения `body_temperature`**, а не ждать факт
+  `fever`. Если есть оба факта, это один признак, а не два.
+- Дубли ищутся только при точном совпадении `source_span`: разные по длине цитаты одного факта
+  не склеиваются; факты без `source_span` не сравниваются.
+- `value` при поиске дублей не учитывается.
 
 ## Клиент
 
@@ -60,6 +176,15 @@ curl http://localhost:8008/health   # identity
 Ожидаемый ответ: `{"service":"<name>","status":"ok","checks":{},"version":"0.1.0"}`.
 
 Состояние инфраструктуры: `docker compose ps` (postgres и qdrant должны быть `healthy`).
+
+Сквозная проверка всего стека (нужен запущенный `docker compose up`): `python scripts/verify.py`.
+
+### Тесты
+
+```bash
+pytest                       # без сети; реальные вызовы LLM отключены
+pytest -m integration_llm    # опционально: реальный DeepSeek (нужен DEEPSEEK_API_KEY)
+```
 
 ## Структура проекта
 

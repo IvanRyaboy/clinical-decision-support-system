@@ -1,0 +1,112 @@
+"""Детерминированная канонизация имён сущностей поверх LLM и пометка дублей.
+
+Это лёгкий alias-словарь, а не terminology grounding (SNOMED/LOINC/RxNorm — отдельная фаза).
+"""
+
+import re
+import unicodedata
+from uuid import uuid4
+
+import structlog
+
+from shared.schemas import ClinicalFact
+
+log = structlog.get_logger()
+
+# Ключи — уже нормализованные (см. _normalize): нижний регистр, «е» вместо «ё», без пунктуации.
+CANONICAL_MAP: dict[str, str] = {
+    # Симптомы
+    "кашель": "cough",
+    "лихорадка": "fever",
+    "повышенная температура": "fever",
+    "головная боль": "headache",
+    "одышка": "dyspnea",
+    "боль в груди": "chest_pain",
+    "тошнота": "nausea",
+    "рвота": "vomiting",
+    # Витальные. «Температура» — измеряемый показатель, а не симптом «лихорадка».
+    "ад": "blood_pressure",
+    "артериальное давление": "blood_pressure",
+    "давление": "blood_pressure",
+    "чсс": "heart_rate",
+    "пульс": "heart_rate",
+    "частота сердечных сокращений": "heart_rate",
+    "температура": "body_temperature",
+    "температура тела": "body_temperature",
+    "spo2": "oxygen_saturation",
+    "сатурация": "oxygen_saturation",
+    "чдд": "respiratory_rate",
+    # Лабораторные
+    "гемоглобин": "hemoglobin",
+    "hgb": "hemoglobin",
+    "креатинин": "creatinine",
+    "соэ": "esr",
+    "лейкоциты": "wbc",
+    "wbc": "wbc",
+    # Препараты (МНН)
+    "парацетамол": "paracetamol",
+    "ибупрофен": "ibuprofen",
+    "аспирин": "aspirin",
+    "ацетилсалициловая кислота": "aspirin",
+    # Диагнозы
+    "орви": "uri",
+    "пневмония": "pneumonia",
+    "гипертоническая болезнь": "hypertension",
+    "гипертония": "hypertension",
+}
+
+_CANONICAL_NAMES = frozenset(CANONICAL_MAP.values())
+_PUNCTUATION = re.compile(r"[^\w\s/-]")  # «_» входит в \w
+
+
+def _normalize(raw: str) -> str:
+    # NFKC: склеивает разложенную «ё» и превращает «SpO₂» в «SpO2».
+    text = unicodedata.normalize("NFKC", raw).lower().replace("ё", "е")
+    return " ".join(_PUNCTUATION.sub(" ", text).split())
+
+
+def canonicalize(raw: str) -> str:
+    """Каноническое имя; неизвестное возвращается нормализованным и логируется."""
+    name = _normalize(raw) or raw.strip().lower()
+    if name in CANONICAL_MAP:
+        return CANONICAL_MAP[name]
+    if name not in _CANONICAL_NAMES:  # модель могла сразу вернуть каноническое имя
+        log.info("unknown_entity", entity=name)
+    return name
+
+
+def deduplicate(facts: list[ClinicalFact]) -> list[ClinicalFact]:
+    """Помечает дубли через duplicate_of. Факты не удаляются, порядок сохраняется.
+
+    Дубль — совпадение canonical_entity, source_span и assertion_status. Основным остаётся
+    факт с максимальной confidence (при равенстве — тот, у которого есть value).
+    """
+    result = [
+        fact.model_copy(update={"id": fact.id or str(uuid4()), "duplicate_of": None})
+        for fact in facts
+    ]
+    groups: dict[tuple, list[ClinicalFact]] = {}
+    for fact in result:
+        if fact.canonical_entity is None or fact.source_span is None:
+            continue
+        key = (fact.canonical_entity, fact.source_span, fact.assertion_status)
+        groups.setdefault(key, []).append(fact)
+
+    for group in groups.values():
+        kept = max(group, key=lambda f: (f.confidence, f.value is not None))
+        for fact in group:
+            if fact is not kept:
+                fact.duplicate_of = kept.id
+    return result
+
+
+def apply_canonicalization(facts: list[ClinicalFact]) -> list[ClinicalFact]:
+    """Проставляет id и canonical_entity каждому факту и помечает дубли."""
+    return deduplicate(
+        [
+            fact.model_copy(
+                update={"id": str(uuid4()), "canonical_entity": canonicalize(fact.entity)}
+            )
+            for fact in facts
+        ]
+    )
