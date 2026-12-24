@@ -94,14 +94,31 @@ def test_fever_duration_aliases() -> None:
     for raw in (
         "длительность лихорадки",
         "длительность температуры",
-        "лихорадит",
-        "температурит",
         "fever duration",
         "fever_duration",
         "fever_duration_days",
     ):
         assert canonicalize(raw) == "fever_duration_days", raw
     assert canonicalize("кашель") == "cough"
+
+
+def test_fever_symptom_aliases() -> None:
+    for raw in ("лихорадка", "лихорадит", "температурит", "febrile", "fever_symptom", "fever"):
+        assert canonicalize(raw) == "fever", raw
+
+
+@pytest.mark.parametrize(
+    ("value", "unit", "expected"),
+    [
+        (None, None, "fever"),
+        (5, "days", "fever_duration_days"),
+        ("5", "дней", "fever_duration_days"),
+        (38.5, "C", "fever"),
+    ],
+)
+def test_fever_verb_with_duration_value(value: Any, unit: str | None, expected: str) -> None:
+    [fact] = apply_canonicalization([_fact("лихорадит", value=value, unit=unit)])
+    assert fact.canonical_entity == expected
 
 
 def test_fever_and_temperature_stay_distinct() -> None:

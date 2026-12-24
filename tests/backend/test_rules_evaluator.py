@@ -33,6 +33,12 @@ def _ids(hits) -> list[str]:
     return [hit.rule_id for hit in hits]
 
 
+DURATION_UNKNOWN = "fever-duration-unknown"
+KAWASAKI_UNKNOWN = "fever-child-kawasaki-unknown-duration"
+# Лихорадка у ребёнка без длительности, в порядке priority.
+CHILD_NO_DURATION = ["fever-derived", DURATION_UNKNOWN, KAWASAKI_UNKNOWN, "fever-child-info"]
+
+
 def test_fever_derived() -> None:
     hits, derived = evaluate(RULESET, [_fact("body_temperature", value=38.5)])
     assert any(fact.canonical_entity == "fever_present" for fact in derived)
@@ -69,7 +75,7 @@ def test_fever_prolonged_fires_adult() -> None:
 
 
 def test_fever_prolonged_not_fires_child() -> None:
-    assert _fever_ids(10) == ["fever-derived", "fever-child-info"]
+    assert _fever_ids(10) == CHILD_NO_DURATION
 
 
 def test_fever_prolonged_not_fires_age_none() -> None:
@@ -98,7 +104,7 @@ def test_fever_child_info_age_18_boundary() -> None:
 
 
 def test_fever_child_info_age_17() -> None:
-    assert _fever_ids(17) == ["fever-derived", "fever-child-info"]
+    assert _fever_ids(17) == CHILD_NO_DURATION
 
 
 AGE_3MO = "fever-child-age-3mo"
@@ -118,7 +124,7 @@ def _child_fever(
 
 def test_fever_child_age_3mo_critical() -> None:
     hits = _child_fever(0, months=2.04)
-    assert _ids(hits) == ["fever-child-age-3mo", "fever-derived", CHILD_INFO]
+    assert _ids(hits) == ["fever-child-age-3mo", *CHILD_NO_DURATION]
     assert hits[0].severity == "critical"
     assert "ehr:patient_age_months" in [f.evidence_quote for f in hits[0].supporting_facts]
 
@@ -169,6 +175,99 @@ def test_fever_child_age_none_no_kawasaki() -> None:
 def test_fever_child_kawasaki_needs_fever() -> None:
     hits, _ = evaluate(RULESET, [_fact("fever_duration_days", value=7)], patient_age=10)
     assert hits == []
+
+
+def test_fever_from_symptom() -> None:
+    hits, derived = evaluate(RULESET, [_fact("fever")])
+    assert [f.canonical_entity for f in derived] == ["fever_present"]
+    assert _ids(hits) == ["fever-from-symptom"]
+
+
+@pytest.mark.parametrize("status", ["absent", "possible", "conditional"])
+def test_fever_from_symptom_needs_present(status: str) -> None:
+    hits, derived = evaluate(RULESET, [_fact("fever", assertion_status=status)], patient_age=10)
+    assert hits == [] and derived == []
+
+
+def test_fever_from_symptom_dedup_with_temp() -> None:
+    facts = [_fact("fever"), _fact("body_temperature", value=38.5)]
+    hits, derived = evaluate(RULESET, facts, patient_age=10)
+    assert [f.canonical_entity for f in derived].count("fever_present") == 1
+    ids = _ids(hits)
+    # Оба основания видны врачу, а правила на fever_present срабатывают по одному разу.
+    assert {"fever-derived", "fever-from-symptom"} <= set(ids)
+    assert ids.count("fever-child-info") == 1
+    assert ids.count(DURATION_UNKNOWN) == 1
+
+
+def test_fever_duration_unknown_derived() -> None:
+    hits, derived = evaluate(RULESET, [_fact("fever")], patient_age=10)
+    assert [f.canonical_entity for f in derived] == ["fever_present", "fever_duration_unknown"]
+    hit = next(item for item in hits if item.rule_id == KAWASAKI_UNKNOWN)
+    assert hit.severity == "warning"
+    assert hit.sources == ["Синтетическая сводка CDSS: Болезнь Кавасаки"]
+
+
+@pytest.mark.parametrize("age", [18, 45, None])
+def test_fever_duration_unknown_not_for_adult(age: int | None) -> None:
+    hits, derived = evaluate(RULESET, [_fact("fever")], patient_age=age)
+    assert all(f.canonical_entity != "fever_duration_unknown" for f in derived)
+    assert KAWASAKI_UNKNOWN not in _ids(hits)
+
+
+def test_fever_duration_known_no_unknown() -> None:
+    facts = [_fact("fever"), _fact("fever_duration_days", value=3)]
+    ids = _ids(evaluate(RULESET, facts, patient_age=10)[0])
+    assert not {DURATION_UNKNOWN, KAWASAKI_UNKNOWN, KAWASAKI} & set(ids)
+
+
+@pytest.mark.parametrize(
+    "duration",
+    [
+        _fact("fever_duration_days"),
+        _fact("fever_duration_days", value="несколько"),
+        _fact("fever_duration_days", value=5, assertion_status="possible"),
+    ],
+    ids=["no-value", "not-a-number", "possible"],
+)
+def test_unusable_duration_keeps_safety_net(duration: ClinicalFact) -> None:
+    ids = _ids(evaluate(RULESET, [_fact("fever"), duration], patient_age=10)[0])
+    assert KAWASAKI_UNKNOWN in ids
+    assert KAWASAKI not in ids
+
+
+def test_fever_duration_unknown_needs_fever() -> None:
+    assert evaluate(RULESET, [], patient_age=10)[0] == []
+
+
+@pytest.mark.parametrize(("present", "fires"), [(False, True), (True, False)])
+def test_not_exists_blocks_rule(present: bool, fires: bool) -> None:
+    ruleset = Ruleset.model_validate(
+        {
+            "ruleset_version": "test",
+            "rules": [
+                {
+                    "id": "guarded",
+                    "severity": "info",
+                    "when": {
+                        "all": [{"fact": "cough"}],
+                        "not_exists": [{"fact": "fever_duration_days"}],
+                    },
+                    "explanation": "x",
+                }
+            ],
+        }
+    )
+    facts = [_fact("cough")]
+    if present:
+        facts.append(_fact("fever_duration_days", value=3))
+    assert (_ids(evaluate(ruleset, facts)[0]) == ["guarded"]) is fires
+
+
+def test_fever_child_kawasaki_with_symptom_fever() -> None:
+    facts = [_fact("fever"), _fact("fever_duration_days", value=5)]
+    ids = _ids(evaluate(RULESET, facts, patient_age=10)[0])
+    assert ids == ["fever-from-symptom", KAWASAKI, "fever-child-info"]
 
 
 def test_hypoxia_hospitalization() -> None:
@@ -415,8 +514,8 @@ def test_urgency_single_bp_supporting_facts_deduped() -> None:
 
 
 def test_ruleset_version_updated() -> None:
-    assert RULESET.ruleset_version == "0.9.7"
-    assert len(RULESET.rules) == 20
+    assert RULESET.ruleset_version == "0.9.8"
+    assert len(RULESET.rules) == 23
 
 
 def test_patient_age_pseudo_fact() -> None:

@@ -1,5 +1,5 @@
 {
-  "ruleset_version": "0.9.7",
+  "ruleset_version": "0.9.8",
   "created_at": "2025-01-01",
   "description": "Синтетический базовый набор правил CDSS для dev/тестов",
   "rules": [
@@ -89,6 +89,51 @@
       "emit": {"entity": "fever_present", "value": true, "unit": null},
       "explanation": "Температура тела {value} °C ≥ 38.0 — выведена лихорадка",
       "sources": ["Синтетическая сводка CDSS: Лихорадка у взрослых", "Синтетическая сводка CDSS: Лихорадка у детей"]
+    },
+    {
+      "id": "fever-from-symptom",
+      "version": "1.0.0",
+      "severity": "info",
+      "priority": 10,
+      "when": {
+        "all": [
+          {"fact": "fever", "op": "==", "value": null, "assertion_status": "present"}
+        ]
+      },
+      "emit": {"entity": "fever_present", "value": true, "unit": null},
+      "explanation": "Лихорадка указана в тексте как симптом — выведен fever_present.",
+      "sources": ["Синтетическая сводка CDSS: Лихорадка у взрослых", "Синтетическая сводка CDSS: Лихорадка у детей"]
+    },
+    {
+      "id": "fever-duration-unknown",
+      "version": "1.0.0",
+      "severity": "info",
+      "priority": 11,
+      "when": {
+        "all": [
+          {"fact": "fever_present", "op": "==", "value": true, "assertion_status": "present"},
+          {"fact": "patient_age", "op": "<", "value": 18, "assertion_status": "present"}
+        ],
+        "not_exists": [
+          {"fact": "fever_duration_days", "assertion_status": "present", "numeric_value": true}
+        ]
+      },
+      "emit": {"entity": "fever_duration_unknown", "value": true},
+      "explanation": "Длительность лихорадки у ребёнка не указана.",
+      "sources": ["Синтетическая сводка CDSS: Болезнь Кавасаки"]
+    },
+    {
+      "id": "fever-child-kawasaki-unknown-duration",
+      "version": "1.0.0",
+      "severity": "warning",
+      "priority": 18,
+      "when": {
+        "all": [
+          {"fact": "fever_duration_unknown", "op": "==", "value": true, "assertion_status": "present"}
+        ]
+      },
+      "explanation": "Длительность лихорадки у ребёнка не указана — уточнить. Если лихорадка ≥ 5 дней — исключить болезнь Кавасаки (≥ 5 дней + ≥ 4 из 5 критериев: конъюнктивит, изменения слизистой рта, конечностей, сыпь, лимфаденопатия).",
+      "sources": ["Синтетическая сводка CDSS: Болезнь Кавасаки"]
     },
     {
       "id": "fever-prolonged-info",

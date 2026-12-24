@@ -39,7 +39,8 @@ GENERATE_SYSTEM_PROMPT = (
     "Сформируй краткое резюме для врача (до ~150 слов, по-русски) строго на основе "
     "переданных структурированных фактов, сработавших правил и найденных источников. "
     "Не придумывай факты и диагнозы, которых нет во входных данных. "
-    "derived_facts — выводы правил (например, fever_present по порогу температуры); "
+    "derived_facts — выводы правил (например, fever_present по порогу температуры или по "
+    "упоминанию лихорадки); "
     "учитывай их как подтверждённые, если explanation правила клинически обосновывает. "
     "Учитывай assertion_status: факты со статусом absent/possible/conditional не подавай "
     "как подтверждённые. Если данных недостаточно — прямо скажи об этом. "
@@ -63,7 +64,9 @@ GENERATE_SYSTEM_PROMPT = (
     "5. rule_hits — авторитетный источник клинических рекомендаций. Если правило сработало — "
     "цитируй его explanation. Если правило НЕ сработало — не выводи соответствующее "
     "предупреждение самостоятельно.\n"
-    "6. В конце summary всегда добавляй «Требует проверки врачом.»"
+    "6. В конце summary всегда добавляй «Требует проверки врачом.»\n"
+    "7. Возраст в summary пиши так, как в patient_age_formatted («2 мес.», «5 лет»). "
+    "НЕ пиши «0 лет»."
 )
 
 # Только при expanded_search: увидев фразу в промпте всегда, модель копирует её и без расширения.
@@ -111,7 +114,9 @@ TEXT_AGE_PROMPT = (
     "\n\n═══ ВОЗРАСТ ИЗ ТЕКСТА ═══\n"
     'Если в user-message age_source="text":\n'
     "- Возраст пациента указан по данным текста и не подтверждён EHR.\n"
-    "- В summary укажи: «Возраст указан по тексту (<patient.age>); требует подтверждения».\n"
+    "- В summary укажи: «Возраст указан по тексту: <patient_age_formatted>; требует "
+    "подтверждения».\n"
+    "- Возраст меньше года указывай в месяцах («2 мес.»), а не как «0».\n"
     "- Правила и подбор источников уже выполнены с этим возрастом. Шкалы сам по-прежнему не "
     "вычисляй — только по rule_hits."
 )
@@ -717,6 +722,29 @@ def unique_sources(retrieved: list[dict]) -> list[str]:
     return list(dict.fromkeys(str(c["source"]) for c in retrieved if c.get("source")))
 
 
+def _format_age(age: float | None, age_months: float | None = None) -> str:
+    """Возраст для текста: младше года — в месяцах.
+
+    patient_age в state — полные годы (у двухмесячного это 0), поэтому месяцы передаются отдельно.
+    """
+    if age is None:
+        return "неизвестен"
+    if age < 1:
+        if age_months is None:
+            if age <= 0:
+                return "менее 1 года"
+            age_months = age * 12
+        if age_months < 1:
+            return "новорождённый"
+        return f"{round(age_months)} мес."
+    years = int(age)
+    if years % 10 == 1 and years % 100 != 11:
+        return f"{years} год"
+    if years % 10 in (2, 3, 4) and years % 100 not in (12, 13, 14):
+        return f"{years} года"
+    return f"{years} лет"
+
+
 def template_generate(state: RecommendationState) -> tuple[str, bool]:
     """Fallback без LLM (template, пустой ключ, ошибка LLM, guard): explanation правил и источники.
 
@@ -744,10 +772,8 @@ def template_generate(state: RecommendationState) -> tuple[str, bool]:
     if state.get("expanded_search"):
         lines += ["", EXPANDED_SEARCH_WARNING]
     if state.get("age_source") == "text":
-        lines += [
-            "",
-            f"Возраст указан по тексту ({state.get('patient_age')}); требует подтверждения.",
-        ]
+        age = _format_age(state.get("patient_age"), state.get("patient_age_months"))
+        lines += ["", f"Возраст указан по тексту: {age}; требует подтверждения."]
     lines += ["", "Требует проверки врачом."]
     return "\n".join(lines), True
 
@@ -836,6 +862,9 @@ def build_generate_messages(state: RecommendationState) -> list[dict[str, str]]:
         )
     user_payload = {
         "patient": {"age": state.get("patient_age"), "sex": state.get("patient_sex")},
+        "patient_age_formatted": _format_age(
+            state.get("patient_age"), state.get("patient_age_months")
+        ),
         "age_source": state.get("age_source", "none"),
         "facts": facts_payload,
         "derived_facts": derived_payload,

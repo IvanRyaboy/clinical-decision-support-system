@@ -80,6 +80,39 @@ def test_count_combined_with_all() -> None:
     assert rule.when.count is not None
 
 
+def _guarded_rule(**when: list) -> dict:
+    return {"id": "guarded", "severity": "info", "when": when, "explanation": "x"}
+
+
+def test_not_exists_field_valid() -> None:
+    rule = Rule.model_validate(
+        _guarded_rule(all=[{"fact": "cough"}], not_exists=[{"fact": "fever_duration_days"}])
+    )
+    assert [guard.fact for guard in rule.when.not_exists] == ["fever_duration_days"]
+    assert rule.when.not_exists[0].assertion_status is None
+    assert rule.when.not_exists[0].numeric_value is False
+
+
+def test_not_exists_with_assertion_status() -> None:
+    guard = {"fact": "fever_duration_days", "assertion_status": "present"}
+    rule = Rule.model_validate(_guarded_rule(all=[{"fact": "cough"}], not_exists=[guard]))
+    assert rule.when.not_exists[0].assertion_status == "present"
+
+
+@pytest.mark.parametrize(
+    "when",
+    [
+        {"all": [{"fact": "cough"}], "not_exists": []},
+        {"all": [{"fact": "cough"}], "not_exists": [{"fact": "a"}] * 4},
+        {"not_exists": [{"fact": "a"}]},
+    ],
+    ids=["empty", "too-many", "without-positive-condition"],
+)
+def test_not_exists_invalid(when: dict) -> None:
+    with pytest.raises(ValidationError):
+        Rule.model_validate(_guarded_rule(**when))
+
+
 def test_duplicate_rule_ids_raise_runtime_error(tmp_path: Path) -> None:
     payload = {
         "ruleset_version": "0.0.1",
@@ -106,9 +139,9 @@ def test_duplicate_rule_ids_raise_runtime_error(tmp_path: Path) -> None:
 
 def test_load_real_ruleset() -> None:
     ruleset = load_ruleset(str(RULESET_PATH))
-    assert ruleset.ruleset_version == "0.9.7"
-    assert len(ruleset.rules) == 20
-    assert len({rule.id for rule in ruleset.rules}) == 20
+    assert ruleset.ruleset_version == "0.9.8"
+    assert len(ruleset.rules) == 23
+    assert len({rule.id for rule in ruleset.rules}) == 23
     priorities = {rule.id: rule.priority for rule in ruleset.rules}
     assert priorities["hypertensive-crisis"] == 0
     assert priorities["hypertensive-urgency"] == 15

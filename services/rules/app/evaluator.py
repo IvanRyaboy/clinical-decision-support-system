@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from shared.schemas import ClinicalFact, RuleHit
 
-from .dsl import Rule, RuleCondition, Ruleset
+from .dsl import Rule, RuleCondition, RuleNotExists, Ruleset
 
 # Extraction канонизирует препараты и диагнозы в свои имена (paracetamol, pneumonia),
 # а DSL-условия пишут fact="medication"|"diagnosis" и value=<canonical>.
@@ -136,6 +136,24 @@ def _match_condition(cond: RuleCondition, facts: list[ClinicalFact]) -> Clinical
     return None
 
 
+def _is_number(value: object) -> bool:
+    try:
+        float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
+def _exists(guard: RuleNotExists, facts: list[ClinicalFact]) -> bool:
+    return any(
+        not fact.duplicate_of
+        and _fact_entity(fact) == guard.fact
+        and guard.assertion_status in (None, fact.assertion_status)
+        and (not guard.numeric_value or _is_number(fact.value))
+        for fact in facts
+    )
+
+
 def _match_when(rule: Rule, facts: list[ClinicalFact]) -> list[ClinicalFact]:
     """Возвращает список matched facts или [] если не сработало."""
     matched: list[ClinicalFact] = []
@@ -160,6 +178,8 @@ def _match_when(rule: Rule, facts: list[ClinicalFact]) -> list[ClinicalFact]:
         if total < count.min or (count.max is not None and total > count.max):
             return []
         matched.extend(count_matched)
+    if any(_exists(guard, facts) for guard in rule.when.not_exists):
+        return []
     # Один факт проходит несколько условий: в hit он нужен один раз. Порядок первых
     # вхождений сохраняется — от него зависит matched[0] в _render_explanation.
     seen = set()
@@ -262,8 +282,18 @@ def evaluate(
             code=None,
             code_system=None,
         )
-        working.append(derived_fact)
-        derived.append(derived_fact)
+        # Два правила могут вывести одно и то же (fever_present: по температуре и по
+        # симптому): факт добавляется один раз, а в hits видны оба основания.
+        known = any(
+            _fact_entity(fact) == derived_fact.canonical_entity
+            and fact.value == derived_fact.value
+            and fact.unit == derived_fact.unit
+            and fact.assertion_status == "present"
+            for fact in working
+        )
+        if not known:
+            working.append(derived_fact)
+            derived.append(derived_fact)
         ranked_hits.append((rule.priority, _hit(rule, matched)))
 
     for rule in [item for item in rules_sorted if item.emit is None]:

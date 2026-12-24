@@ -10,6 +10,7 @@ import pytest
 
 from services.gateway.app.graph import (
     _age_months_from_birthdate,
+    _format_age,
     _merge_age,
     build_generate_messages,
     initial_state,
@@ -188,7 +189,36 @@ def test_template_marks_text_age(source: str) -> None:
     state = initial_state("p", "текст")
     state["patient_age"], state["age_source"] = 70, source
     summary, _ = template_generate(state)
-    assert ("Возраст указан по тексту (70)" in summary) is (source == "text")
+    assert ("Возраст указан по тексту: 70 лет;" in summary) is (source == "text")
+
+
+@pytest.mark.parametrize(
+    ("age", "months", "expected"),
+    [
+        (None, None, "неизвестен"),
+        (0, 2.04, "2 мес."),
+        (0.17, None, "2 мес."),
+        (0, 0.69, "новорождённый"),
+        (0, 0, "новорождённый"),
+        (0, None, "менее 1 года"),
+        (1, 12, "1 год"),
+        (3, None, "3 года"),
+        (5, None, "5 лет"),
+        (11, None, "11 лет"),
+        (21, None, "21 год"),
+    ],
+)
+def test_format_age(age: float | None, months: float | None, expected: str) -> None:
+    assert _format_age(age, months) == expected
+
+
+def test_infant_age_is_not_shown_as_zero() -> None:
+    state = initial_state("p", "мальчик 2 месяца")
+    state["patient_age"], state["patient_age_months"], state["age_source"] = 0, 2.04, "text"
+    summary, _ = template_generate(state)
+    assert "Возраст указан по тексту: 2 мес.;" in summary
+    _, user = build_generate_messages(state)
+    assert json.loads(user["content"])["patient_age_formatted"] == "2 мес."
 
 
 def test_every_rule_source_exists_in_corpus() -> None:

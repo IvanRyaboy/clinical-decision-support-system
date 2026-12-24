@@ -107,7 +107,8 @@ curl.exe -i "$env:LLM_BASE_URL/models" -H "Authorization: Bearer $env:DEEPSEEK_A
 | canonical_entity | raw aliases |
 |---|---|
 | `cough` | кашель |
-| `fever` | лихорадка, повышенная температура |
+| `fever` | лихорадка, повышенная температура, лихорадит, температурит, febrile, fever_symptom |
+| `fever_duration_days` | длительность лихорадки, длительность температуры, fever duration; «лихорадит» / «температурит» с `value` в днях |
 | `headache` | головная боль |
 | `dyspnea` | одышка |
 | `chest_pain` | боль в груди |
@@ -141,9 +142,9 @@ curl.exe -i "$env:LLM_BASE_URL/models" -H "Authorization: Bearer $env:DEEPSEEK_A
 **Ограничения:**
 
 - `fever` (симптом) и `body_temperature` (витальный показатель) — разные сущности и не
-  объединяются. На «температура 38.5» модель возвращает только `body_temperature`, поэтому
-  **правила фазы 8 должны выводить лихорадку из значения `body_temperature`**, а не ждать факт
-  `fever`. Если есть оба факта, это один признак, а не два.
+  объединяются. На «температура 38.5» модель возвращает только `body_temperature`, на «лихорадит»
+  без числа — только `fever`, поэтому `fever_present` выводят два правила: `fever-derived` (по
+  значению) и `fever-from-symptom` (по слову). Если есть оба факта, это один признак, а не два.
 - Дубли ищутся только при точном совпадении `source_span`: разные по длине цитаты одного факта
   не склеиваются; факты без `source_span` не сравниваются.
 - `value` при поиске дублей не учитывается.
@@ -373,7 +374,7 @@ Invoke-RestMethod -Method Post http://127.0.0.1:8003/search -ContentType 'applic
 ## Экспертные правила (фаза 8)
 
 - Хранилище: `data/rules/rules_v1.json` (в git, монтируется в rules-сервис read-only).
-- Формат: JSON-объект с `ruleset_version` и массивом `rules`. Каждое правило имеет `id`, `version`, `severity`, `priority`, `when` (`all`/`any`/`count`), `emit` (если derived), `explanation`, `sources`.
+- Формат: JSON-объект с `ruleset_version` и массивом `rules`. Каждое правило имеет `id`, `version`, `severity`, `priority`, `when` (`all`/`any`/`count`/`not_exists`), `emit` (если derived), `explanation`, `sources`.
 - Evaluator: собственный Python-evaluator, два шага — derived rules (в порядке priority) → action rules (по working_facts с derived). Один проход, без fixed point.
 - Derived facts: пример — `fever-derived` (`body_temperature` ≥ 38.0 → `fever_present`). Derived facts не попадают в `Recommendation.facts` (это выводы правил, не факты из текста); они видны через `rule_hits[].explanation` и в `state.derived_facts` (для generate).
 - Canonical entity: правила пишутся на `canonical_entity`. Условия `fact: "medication"` / `fact: "diagnosis"` сопоставляются с каноническими именами препаратов и диагнозов (`paracetamol`, `pneumonia`, …). Расширение canonical map — при добавлении нового правила, которому нужна новая сущность.
@@ -388,6 +389,9 @@ Invoke-RestMethod -Method Post http://127.0.0.1:8003/search -ContentType 'applic
 | `ibuprofen-gi-critical` | critical | ибупрофен + ЖКТ-кровотечение | Ибупрофен (взрослые); Ибупрофен (дети) |
 | `hypoxia-hospitalization` | critical | SpO2 < 93% | Одышка |
 | `fever-derived` | info | `body_temperature` ≥ 38.0 → `fever_present` | Лихорадка у взрослых; Лихорадка у детей |
+| `fever-from-symptom` | info | derived: `fever` present → `fever_present`, priority 10 | Лихорадка у взрослых; Лихорадка у детей |
+| `fever-duration-unknown` | info | derived: `fever_present` + `patient_age` < 18 + нет числового `fever_duration_days` → `fever_duration_unknown`, priority 11 | Болезнь Кавасаки |
+| `fever-child-kawasaki-unknown-duration` | warning | `fever_duration_unknown`, priority 18 | Болезнь Кавасаки |
 | `fever-prolonged-info` | info | `fever_present` + `patient_age` ≥ 18, priority 20 | Лихорадка у взрослых |
 | `fever-child-age-3mo` | critical | `fever_present` + `patient_age_months` < 3, priority 3 | Лихорадка у детей |
 | `fever-child-kawasaki` | warning | `fever_present` + `patient_age` < 18 + `fever_duration_days` ≥ 5, priority 18 | Болезнь Кавасаки |
@@ -405,7 +409,18 @@ Invoke-RestMethod -Method Post http://127.0.0.1:8003/search -ContentType 'applic
 | `pneumonia-crb65-score-1` | warning | пневмония + возраст ≥ 18 + ровно 1 компонент CRB-65, priority 12 | Внебольничная пневмония |
 | `pneumonia-crb65-score-2-plus` | critical | пневмония + возраст ≥ 18 + 2 и более компонентов CRB-65, priority 5 | Внебольничная пневмония |
 
-Всего 20 правил, `ruleset_version` 0.9.7.
+Всего 23 правила, `ruleset_version` 0.9.8.
+
+Лихорадка без термометрии и неизвестная длительность (v0.9.7, фаза 10i):
+
+- `fever-from-symptom` (derived) — факт `fever` present → `fever_present`. Extraction извлекает
+  `fever` из «лихорадит», «температурит», «febrile» и из «37.5 на жаропонижающих».
+- Если сработали и `fever-derived`, и `fever-from-symptom`, `fever_present` добавляется в
+  `derived_facts` один раз (evaluator дедуплицирует по `entity`, `value`, `unit`); оба правила
+  остаются в `rule_hits`.
+- `fever-duration-unknown` (derived) + `fever-child-kawasaki-unknown-duration` (warning) — ребёнок
+  с лихорадкой без названной длительности: «уточнить; при ≥ 5 днях — исключить болезнь
+  Кавасаки». «Несколько дней» и факт без числа длительностью не считаются.
 
 Правила о тактике при лихорадке разделены по возрасту:
 
@@ -418,7 +433,8 @@ Invoke-RestMethod -Method Post http://127.0.0.1:8003/search -ContentType 'applic
   месяцев и ≥ 39.0 °C без очага — ОАМ и посев крови.
 - `fever-child-kawasaki` (warning) — при `patient_age` < 18 и лихорадке ≥ 5 дней: исключить
   болезнь Кавасаки; источник — `fever-child-kawasaki-001`.
-- При `patient_age` = None не срабатывает ни одно из них; `fever-derived` от возраста не зависит.
+- При `patient_age` = None не срабатывает ни одно из них; `fever-derived` и `fever-from-symptom`
+  от возраста не зависят.
 
 `sources` — точные `source`-строки корпуса. У правил, не зависящих от возраста, перечислены оба
 варианта; пациенту достаётся тот, что прошёл фильтр `population`.
@@ -431,7 +447,7 @@ Invoke-RestMethod -Method Post http://127.0.0.1:8003/search -ContentType 'applic
   при подозрении на пневмонию оценить тяжесть по валидной для возраста шкале и обсудить с врачом
   показания к госпитализации.»
 
-Проверка: `GET http://127.0.0.1:8002/health` (`ruleset_loaded`, `rules_count=20`), `GET http://127.0.0.1:8002/rules`. Если rules-сервис недоступен, `/recommend` отвечает 200 с пустыми `rule_hits`.
+Проверка: `GET http://127.0.0.1:8002/health` (`ruleset_loaded`, `rules_count=23`), `GET http://127.0.0.1:8002/rules`. Если rules-сервис недоступен, `/recommend` отвечает 200 с пустыми `rule_hits`.
 
 ### DSL count
 
@@ -453,6 +469,23 @@ Invoke-RestMethod -Method Post http://127.0.0.1:8003/search -ContentType 'applic
 - Одно условие — один компонент: если два измерения АД удовлетворяют одному условию, это 1.
 - `min: 0` имеет смысл только вместе с `all` или `any`: правило без единого совпавшего факта не
   срабатывает.
+
+### DSL not_exists
+
+```json
+"when": {
+  "all": [{"fact": "fever_present", "value": true, "assertion_status": "present"}],
+  "not_exists": [
+    {"fact": "fever_duration_days", "assertion_status": "present", "numeric_value": true}
+  ]
+}
+```
+
+- `not_exists` — до 3 элементов `{fact, assertion_status?, numeric_value?}`. Правило не срабатывает,
+  если есть хотя бы один факт с таким `canonical_entity` (и статусом, если задан).
+- `numeric_value: true` — учитываются только факты с числовым `value`.
+- Нужен хотя бы один положительный блок (`all`/`any`/`count`); пустой список — ошибка валидации.
+- Derived facts, которые видит `not_exists`, должны быть выведены правилом с меньшим `priority`.
 
 ### CRB-65 полный
 
@@ -495,7 +528,7 @@ Invoke-RestMethod -Method Post http://127.0.0.1:8003/search -ContentType 'applic
 - Multi-BP: условия сопоставляются с фактами независимо. При двух измерениях АД в одном тексте возможно двойное срабатывание `hypertensive-crisis` + `hypertensive-urgency`: пороги warning набираются из разных измерений, а криз по одному измерению не подавляет warning по другому. Нужен same-fact grouping в evaluator — фаза 9.x.
 - `_render_explanation` берёт `{value}` и `{entity}` из `matched[0]` — первого факта, найденного по `all`. Для правил, где триггеры в `any`, а в `all` только ограничители (guards), в текст может попасть значение guard вместо триггера (`hypertensive-urgency` на «АД 120/80, повторно АД 170/95» показывал 120/80). С ruleset 0.8.4 `{value}` из `hypertensive-urgency` убран. Для других правил такого вида решение отложено до фазы 9.x (same-fact grouping или rule-level `render_value_from`). У `hypertensive-crisis` (только `any`) `{value}` — значение факта по первому сработавшему условию.
 - `supporting_facts` и `trace.matched_facts` дедуплицируются по `(entity, canonical_entity, value, unit, assertion_status, evidence_quote)`: факт, прошедший несколько условий, указывается один раз.
-- Многошаговый forward chaining (> 1 прохода) не реализован. Для текущих 20 правил достаточно; при росте — durable_rules/Drools.
+- Многошаговый forward chaining (> 1 прохода) не реализован. Для текущих 23 правил достаточно; при росте — durable_rules/Drools.
 - Шкала CRB-65 в фазе 8 отсутствовала; полная версия добавлена в фазе 10b (см. «CRB-65 полный»).
 - Правила опираются на `canonical_entity`, не на SNOMED/LOINC/RxNorm. Терминологический grounding — фаза 10.
 - Отдельного UI-экрана «Правила» нет: hits видны в RecommendPanel в ответе `/recommend` и в SSE `done.hits`.
@@ -561,8 +594,18 @@ Invoke-RestMethod -Method Post http://127.0.0.1:8003/search -ContentType 'applic
   срабатывает, population `child`).
 - С v0.9.4 возраст из текста по-прежнему участвует в CRB-65, но помечается: в user-message
   generate передаётся `age_source`, и при `"text"` system prompt просит написать в `summary`
-  «Возраст указан по тексту (<значение>); требует подтверждения». Это soft-prompt; в
+  «Возраст указан по тексту: <значение>; требует подтверждения». Это soft-prompt; в
   fallback-шаблоне строка добавляется кодом. При `"fhir"` оговорки нет.
+
+### Форматирование возраста (v0.9.7)
+
+- Младше года — в месяцах («2 мес.»), младше месяца — «новорождённый», не «0». Месяцы берутся из
+  `patient_age_months`: `patient_age` — полные годы.
+- Тот же текст уходит в generate как `patient_age_formatted`; fallback-шаблон форматирует кодом.
+  Формулировку в ответе LLM код не проверяет.
+- «Неприменимо по возрасту» в `summary` — не дефект: для 11-летнего порог «3–36 месяцев» из
+  `fever-child-info` действительно неприменим. Запрет в prompt относится к выводам при
+  недостатке данных, а не по возрасту.
 
 ### Длительность лихорадки и возраст в месяцах (v0.9.6)
 
@@ -705,6 +748,9 @@ Invoke-RestMethod -Method Post http://127.0.0.1:8003/search -ContentType 'applic
 
 ### Ограничения фазы 10h
 
+Пункты о напоминании без длительности, лихорадке без цифры, «неприменимо по возрасту» и возрасте
+«0» закрыты или пересмотрены в фазе 10i.
+
 - `cough_duration_days` не извлекается — только `fever_duration_days`. Хронический кашель
   (> 3 недель) — отдельная фаза.
 - «Несколько дней» без числа не извлекается.
@@ -715,6 +761,16 @@ Invoke-RestMethod -Method Post http://127.0.0.1:8003/search -ContentType 'applic
 - Запрет «неприменимо» — soft-prompt, не гарантия; post-gen guard отложен. Модель всё ещё пишет,
   что порог 3–36 месяцев «неприменим по возрасту», когда возраст известен.
 - Для ребёнка младше года `patient_age` = 0, и оговорка о возрасте из текста показывает «0».
+
+### Ограничения фазы 10i
+
+- `fever-from-symptom` зависит от extraction: если LLM не извлекла `fever`, правило молчит.
+- Предупреждение «уточнить длительность» появляется при любой детской лихорадке без числа дней —
+  возможен шум в первые часы болезни; safety net здесь важнее.
+- Давность и динамика не различаются: «лихорадки сейчас нет, но была» модель может извлечь и как
+  `present`, и как `absent`.
+- Факт `fever` present включает `fever_present`, даже если названа температура ниже 38.0
+  («лихорадит, утром 37.2»): слово врача важнее одного измерения.
 
 ## Authentication (phase 6b)
 
@@ -870,6 +926,8 @@ Docker Desktop на Windows пробрасывает порты только н�
 - v0.9.6 — фаза 10h: `fever_duration_days`, `fever-child-age-3mo` (critical) отделено от
   `fever-child-info`, новое `fever-child-kawasaki` и чанк `fever-child-kawasaki-001` (26 чанков);
   20 правил, ruleset 0.9.7.
+- v0.9.7 — фаза 10i: лихорадка по симптому (`fever-from-symptom`), предупреждение о неизвестной
+  длительности у детей, DSL `not_exists`, возраст младше года в месяцах; 23 правила, ruleset 0.9.8.
 
 ## Структура проекта
 

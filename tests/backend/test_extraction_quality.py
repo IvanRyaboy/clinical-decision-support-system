@@ -224,6 +224,41 @@ async def test_real_llm_other_durations_are_not_fever_duration(text: str):
     assert "fever_duration_days" not in facts, facts
 
 
+def _present(facts: dict[str, list], name: str) -> list:
+    return [f for f in facts.get(name, []) if f.assertion_status == "present"]
+
+
+@pytest.mark.integration_llm
+@_needs_llm
+async def test_real_llm_fever_word_with_duration():
+    facts = await _real_facts("лихорадит 5 дней")
+    assert _present(facts, "fever"), facts
+    assert [float(f.value) for f in _present(facts, "fever_duration_days")] == [5], facts
+
+
+@pytest.mark.integration_llm
+@_needs_llm
+async def test_real_llm_fever_on_antipyretics():
+    facts = await _real_facts("температура 37.5 на жаропонижающих")
+    assert _present(facts, "fever"), facts
+    assert all(float(f.value) < 38 for f in _present(facts, "body_temperature")), facts
+
+
+@pytest.mark.integration_llm
+@_needs_llm
+async def test_real_llm_negated_fever():
+    facts = await _real_facts("лихорадки нет, температура 36.6")
+    assert not _present(facts, "fever"), facts
+
+
+@pytest.mark.integration_llm
+@_needs_llm
+async def test_real_llm_temperature_number_is_not_duplicated_as_fever():
+    facts = await _real_facts("температура 38.5")
+    assert [float(f.value) for f in _present(facts, "body_temperature")] == [38.5], facts
+    assert not _present(facts, "fever"), facts
+
+
 @pytest.mark.integration_llm
 @_needs_llm
 async def test_real_llm_dyspnea_is_not_respiratory_rate():

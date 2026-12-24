@@ -19,6 +19,10 @@ CANONICAL_MAP: dict[str, str] = {
     "кашель": "cough",
     "лихорадка": "fever",
     "повышенная температура": "fever",
+    "лихорадит": "fever",
+    "температурит": "fever",
+    "febrile": "fever",
+    "fever_symptom": "fever",
     "головная боль": "headache",
     "одышка": "dyspnea",
     "боль в груди": "chest_pain",
@@ -85,8 +89,6 @@ CANONICAL_MAP: dict[str, str] = {
     # Длительность лихорадки. Длительность кашля не извлекается: «кашель» — это cough.
     "длительность лихорадки": "fever_duration_days",
     "длительность температуры": "fever_duration_days",
-    "лихорадит": "fever_duration_days",
-    "температурит": "fever_duration_days",
     "fever duration": "fever_duration_days",
     "fever_duration": "fever_duration_days",
     # Демография. Страховка на случай, если модель назовёт entity не «patient_age»:
@@ -150,13 +152,20 @@ def deduplicate(facts: list[ClinicalFact]) -> list[ClinicalFact]:
     return result
 
 
+def _canonical_for(fact: ClinicalFact) -> str:
+    """canonicalize() плюс один случай, где имени мало: «лихорадит» со сроком в днях."""
+    name = canonicalize(fact.entity)
+    unit = str(fact.unit or "").lower()
+    if name == "fever" and fact.value is not None and unit.startswith(("day", "дн", "ден", "сут")):
+        return "fever_duration_days"
+    return name
+
+
 def apply_canonicalization(facts: list[ClinicalFact]) -> list[ClinicalFact]:
     """Проставляет id и canonical_entity каждому факту и помечает дубли."""
     return deduplicate(
         [
-            fact.model_copy(
-                update={"id": str(uuid4()), "canonical_entity": canonicalize(fact.entity)}
-            )
+            fact.model_copy(update={"id": str(uuid4()), "canonical_entity": _canonical_for(fact)})
             for fact in facts
         ]
     )

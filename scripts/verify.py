@@ -3,7 +3,7 @@
 Шаги: health, auth, login, gateway /recommend, SSE-стрим, audit (цепочка хэшей),
 audit actor_id, identity (JWT), extraction (stub / llm), SSE streaming generate,
 retrieval (hybrid search), recommend с источниками (нужен выполненный ingest),
-rules DSL (derived facts, BP-операторы, count, 20 правил), patient context (FHIR Patient,
+rules DSL (derived facts, BP-операторы, count, not_exists, 23 правила), patient context (FHIR Patient,
 CRB-65, age-aware retrieval, population-фильтр).
 Выход с кодом 1 при первой ошибке.
 
@@ -445,12 +445,12 @@ def check_rules_cases(token: str | None) -> None:
         assert health_body.get("status") == "ok", health_body
         checks = health_body.get("checks") or {}
         assert checks.get("ruleset_loaded") is True, checks
-        assert checks.get("rules_count") == 20, checks
+        assert checks.get("rules_count") == 23, checks
         listed = client.get("http://127.0.0.1:8002/rules")
         assert listed.status_code == 200, f"GET /rules -> {listed.status_code}: {listed.text[:200]}"
-        assert listed.json().get("ruleset_version") == "0.9.7", listed.json()
+        assert listed.json().get("ruleset_version") == "0.9.8", listed.json()
         rules = listed.json().get("rules") or []
-        assert len(rules) == 20, f"GET /rules: ожидалось 20 правил, получено {len(rules)}"
+        assert len(rules) == 23, f"GET /rules: ожидалось 23 правила, получено {len(rules)}"
 
         for text, expected_ids, expect_critical in cases:
             r = client.post(
@@ -850,7 +850,9 @@ def check_patient_context(token: str | None) -> None:
         assert "fever-prolonged-info" not in rule_ids, f"adult FUO rule fired for child: {rule_ids}"
         assert "fever-child-age-3mo" not in rule_ids, f"infant rule fired at 10+: {rule_ids}"
         assert "fever-child-kawasaki" not in rule_ids, f"kawasaki without duration: {rule_ids}"
-        ok("child fever: fever-child-info fires; no age-3mo, kawasaki, prolonged")
+        assert "fever-child-kawasaki-unknown-duration" in rule_ids, f"no safety net: {rule_ids}"
+        assert "fever-from-symptom" not in rule_ids, f"temperature duplicated as fever: {rule_ids}"
+        ok("child fever: fever-child-info + kawasaki-unknown; no age-3mo, kawasaki, prolonged")
 
         # 14.26: у взрослого — наоборот.
         rule_ids = {h["rule_id"] for h in recommend(PATIENT_ID, fever_query)["rule_hits"]}
@@ -905,6 +907,57 @@ def check_patient_context(token: str | None) -> None:
         assert "fever-child-info" in rule_ids, rule_ids
         assert "fever-child-age-3mo" not in rule_ids, f"infant rule at 2 years: {rule_ids}"
         ok("2 months + fever: age-3mo critical; 2 years: not")
+
+        kawasaki = "fever-child-kawasaki"
+        kawasaki_unknown = "fever-child-kawasaki-unknown-duration"
+
+        def child_fever(text: str) -> tuple[set[str], dict[str, list]]:
+            """rule_ids и факты со статусом present по canonical_entity."""
+            body = recommend(child, text)
+            present: dict[str, list] = {}
+            for fact in body["facts"]:
+                if fact["assertion_status"] == "present":
+                    present.setdefault(fact["canonical_entity"], []).append(fact["value"])
+            return {h["rule_id"] for h in body["rule_hits"]}, present
+
+        # 14.31: лихорадка словом, без цифры температуры.
+        rule_ids, present = child_fever("лихорадит 5 дней, кашель")
+        assert "fever" in present and present.get("fever_duration_days") == [5], present
+        expected = {"fever-from-symptom", "fever-child-info", kawasaki, "fever-cough-workup-info"}
+        assert expected <= rule_ids, f"'лихорадит 5 дней': {rule_ids}"
+        assert kawasaki_unknown not in rule_ids, rule_ids
+        ok("'лихорадит 5 дней' (no number): fever-from-symptom + kawasaki fires")
+
+        # 14.32: длительность не названа — предупреждение «уточнить».
+        rule_ids, _ = child_fever("лихорадит, кашель, слабость")
+        expected = {"fever-from-symptom", "fever-child-info", kawasaki_unknown}
+        assert expected <= rule_ids, f"'лихорадит' без длительности: {rule_ids}"
+        assert kawasaki not in rule_ids, rule_ids
+        ok("'лихорадит' without duration: kawasaki-unknown warning fires")
+
+        # 14.33: меньше 5 дней — ни одного предупреждения о Кавасаки.
+        rule_ids, _ = child_fever("лихорадит 3 дня, кашель")
+        assert {"fever-from-symptom", "fever-child-info"} <= rule_ids, rule_ids
+        assert not {kawasaki, kawasaki_unknown} & rule_ids, rule_ids
+        ok("'лихорадит 3 дня': no kawasaki warnings (duration known <5)")
+
+        # 14.34: температура сбита жаропонижающими — лихорадка была.
+        rule_ids, present = child_fever("температура 37.5 на жаропонижающих, кашель")
+        assert "fever" in present, present
+        expected = {"fever-from-symptom", "fever-child-info", kawasaki_unknown}
+        assert expected <= rule_ids, f"antipyretics: {rule_ids}"
+        assert "fever-derived" not in rule_ids, rule_ids
+        ok("'37.5 на жаропонижающих': fever_present from symptom")
+
+        # 14.35: младше года — возраст в месяцах, не «0».
+        body = recommend(unknown, "мальчик 2 месяца, температура 38.5")
+        rule_ids = {h["rule_id"] for h in body["rule_hits"]}
+        expected = {"fever-derived", "fever-child-age-3mo", "fever-child-info", kawasaki_unknown}
+        assert expected <= rule_ids, rule_ids
+        summary = body["summary"].lower()
+        assert "по тексту: 0" not in summary and "по тексту (0" not in summary, summary[:300]
+        assert "2 мес" in summary, f"expected months formatting: {body['summary'][:500]}"
+        ok("age < 1 formatted in months (not 0)")
 
         # Soft-prompt: формулировки модели не гарантированы, поэтому не assert.
         summary = recommend(child, fever_query)["summary"].lower()

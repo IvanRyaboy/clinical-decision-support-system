@@ -49,10 +49,30 @@ class RuleCount(BaseModel):
         return self
 
 
+class RuleNotExists(BaseModel):
+    """Факт, которого не должно быть: при любом совпадении правило не срабатывает."""
+
+    fact: str
+    assertion_status: Literal["present", "absent", "possible", "conditional"] | None = None
+    # True — «существует» только факт с числом: «лихорадит несколько дней» не закрывает
+    # вопрос о длительности.
+    numeric_value: bool = False
+
+
 class RuleWhen(BaseModel):
     all: list[RuleCondition] = Field(default_factory=list)
     any: list[RuleCondition] = Field(default_factory=list)
     count: RuleCount | None = None
+    not_exists: list[RuleNotExists] = Field(default_factory=list, max_length=3)
+
+    @model_validator(mode="after")
+    def _not_exists_is_a_guard(self) -> RuleWhen:
+        if "not_exists" in self.model_fields_set and not self.not_exists:
+            raise ValueError("not_exists задан, но пуст")
+        # Одного отрицания мало: такое правило не имело бы matched facts и молча не работало бы.
+        if self.not_exists and not (self.all or self.any or self.count):
+            raise ValueError("not_exists требует хотя бы одного условия all, any или count")
+        return self
 
 
 class RuleEmit(BaseModel):
