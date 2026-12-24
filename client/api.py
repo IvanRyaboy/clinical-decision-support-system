@@ -129,9 +129,7 @@ class CDSSApi:
 
     async def health_all(self) -> dict[str, bool]:
         """Параллельно GET /health на портах 8000–8008. Без Authorization."""
-        results = await asyncio.gather(
-            *[self._check_health(service) for service in SERVICE_PORTS]
-        )
+        results = await asyncio.gather(*[self._check_health(service) for service in SERVICE_PORTS])
         return dict(results)
 
     async def login(self, email: str, password: str) -> dict[str, Any]:
@@ -142,7 +140,8 @@ class CDSSApi:
         response.raise_for_status()
         payload = response.json()
         if not isinstance(payload, dict):
-            raise ValueError(f"Unexpected login response: {payload!r}")
+            # ValueError: login_dialog и health-check ловят ValueError, не TypeError.
+            raise ValueError(f"Unexpected login response: {payload!r}")  # noqa: TRY004
         return payload
 
     async def register(
@@ -158,7 +157,8 @@ class CDSSApi:
         response.raise_for_status()
         payload = response.json()
         if not isinstance(payload, dict):
-            raise ValueError(f"Unexpected register response: {payload!r}")
+            # ValueError: UI ловит ValueError при разборе ответа identity.
+            raise ValueError(f"Unexpected register response: {payload!r}")  # noqa: TRY004
         return payload
 
     async def me(self) -> dict[str, Any]:
@@ -171,7 +171,8 @@ class CDSSApi:
         response.raise_for_status()
         payload = response.json()
         if not isinstance(payload, dict):
-            raise ValueError(f"Unexpected me response: {payload!r}")
+            # ValueError: ensure_session/login_dialog ловят ValueError, не TypeError.
+            raise ValueError(f"Unexpected me response: {payload!r}")  # noqa: TRY004
         return payload
 
     async def recommend(self, patient_id: str, text: str) -> dict[str, Any]:
@@ -183,12 +184,11 @@ class CDSSApi:
         self._check_response(response)
         payload = response.json()
         if not isinstance(payload, dict):
-            raise ValueError(f"Unexpected recommend response: {payload!r}")
+            # ValueError: панель рекомендации показывает текст ошибки ValueError.
+            raise ValueError(f"Unexpected recommend response: {payload!r}")  # noqa: TRY004
         return payload
 
-    async def stream_recommend(
-        self, patient_id: str, text: str
-    ) -> AsyncIterator[dict[str, Any]]:
+    async def stream_recommend(self, patient_id: str, text: str) -> AsyncIterator[dict[str, Any]]:
         """Читает SSE POST /recommend/stream и отдаёт {event, data}. Текст — только в body."""
         async with aconnect_sse(
             self._client,
@@ -222,7 +222,8 @@ class CDSSApi:
         self._check_response(response)
         payload = response.json()
         if not isinstance(payload, list):
-            raise ValueError(f"Unexpected audit response: {payload!r}")
+            # ValueError: audit_panel ловит Exception и показывает str(exc).
+            raise ValueError(f"Unexpected audit response: {payload!r}")  # noqa: TRY004
         return payload
 
     async def close(self) -> None:

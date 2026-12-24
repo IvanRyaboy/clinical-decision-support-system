@@ -22,7 +22,7 @@ async def _warmup_models() -> None:
     try:
         await asyncio.to_thread(warmup)
         log.info("models_loaded")
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 — warmup best-effort: сервис стартует и без моделей
         log.warning("models_warmup_failed", error=str(exc)[:300])
 
 
@@ -55,7 +55,7 @@ async def health() -> HealthStatus:
             checks["qdrant"] = True
         finally:
             await client.close()
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 — /health: любой сбой Qdrant → degraded
         log.warning("qdrant_unreachable", error=repr(exc)[:300])
     status = "ok" if checks["qdrant"] else "degraded"
     return HealthStatus(service=SERVICE, status=status, checks=checks)
@@ -172,7 +172,7 @@ async def search(req: RetrievalRequest) -> RetrievalResult:
                     score=float(point.score),
                 )
             )
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 — best-effort: пустой результат вместо 500
         # Retrieval — best-effort: gateway получает пустой результат, а не 500.
         log.warning("retrieval_failed", error=repr(exc)[:300])
         return RetrievalResult(chunks=[])

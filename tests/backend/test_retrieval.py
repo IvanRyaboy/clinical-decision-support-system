@@ -237,9 +237,7 @@ def _mixed_points() -> list[ScoredPoint]:
     return _points(1.0, 0.9, 0.8, 0.45, 0.40, sources=[_ADULT] * 3 + [_CHILD] * 2)
 
 
-async def test_exclude_before_threshold(
-    api: AsyncClient, monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def test_exclude_before_threshold(api: AsyncClient, monkeypatch: pytest.MonkeyPatch) -> None:
     sources = await _search_points(api, monkeypatch, _mixed_points(), ["дет"])
     assert sources == [_ADULT] * 3
 
@@ -252,9 +250,7 @@ async def test_exclude_child_takes_pediatric(
     assert sources == [_CHILD] * 2
 
 
-async def test_exclude_all_returns_empty(
-    api: AsyncClient, monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def test_exclude_all_returns_empty(api: AsyncClient, monkeypatch: pytest.MonkeyPatch) -> None:
     log = MagicMock()
     monkeypatch.setattr(retrieval_main, "log", log)
     points = _points(1.0, 0.5, sources=[_CHILD] * 2)
@@ -337,16 +333,12 @@ async def _population_ids(
 
 
 @pytest.mark.usefixtures("fake_dense")
-async def test_include_population_child(
-    memory_client: AsyncQdrantClient, api: AsyncClient
-) -> None:
+async def test_include_population_child(memory_client: AsyncQdrantClient, api: AsyncClient) -> None:
     assert await _population_ids(memory_client, api, ["child", "both"]) == {"child", "both"}
 
 
 @pytest.mark.usefixtures("fake_dense")
-async def test_include_population_adult(
-    memory_client: AsyncQdrantClient, api: AsyncClient
-) -> None:
+async def test_include_population_adult(memory_client: AsyncQdrantClient, api: AsyncClient) -> None:
     assert await _population_ids(memory_client, api, ["adult", "both"]) == {"adult", "both"}
 
 
@@ -454,12 +446,8 @@ async def test_fever_child_found(memory_client: AsyncQdrantClient, api: AsyncCli
 
 
 @pytest.mark.usefixtures("fake_dense")
-async def test_kawasaki_found_for_child(
-    memory_client: AsyncQdrantClient, api: AsyncClient
-) -> None:
-    ids = await _corpus_ids(
-        memory_client, api, "болезнь Кавасаки лихорадка", ["child", "both"]
-    )
+async def test_kawasaki_found_for_child(memory_client: AsyncQdrantClient, api: AsyncClient) -> None:
+    ids = await _corpus_ids(memory_client, api, "болезнь Кавасаки лихорадка", ["child", "both"])
     assert "fever-child-kawasaki-001" in ids
 
 

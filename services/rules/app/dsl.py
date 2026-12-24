@@ -134,7 +134,10 @@ def load_ruleset(path: str) -> Ruleset:
         raise RuntimeError(f"ruleset {path} содержит невалидный JSON: {exc}") from exc
 
     if not isinstance(raw, dict):
-        raise RuntimeError(f"ruleset {path}: ожидался JSON-объект, получено {type(raw).__name__}")
+        # RuntimeError: контракт load_ruleset; тесты ждут RuntimeError, не TypeError.
+        raise RuntimeError(  # noqa: TRY004
+            f"ruleset {path}: ожидался JSON-объект, получено {type(raw).__name__}"
+        )
 
     try:
         ruleset = Ruleset.model_validate(raw)
@@ -147,7 +150,8 @@ def load_ruleset(path: str) -> Ruleset:
     duplicates: list[str] = []
     for rule in ruleset.rules:
         if not isinstance(rule.priority, int):
-            raise RuntimeError(f"правило {rule.id}: priority должен быть int")
+            # RuntimeError: контракт load_ruleset; тесты ждут RuntimeError, не TypeError.
+            raise RuntimeError(f"правило {rule.id}: priority должен быть int")  # noqa: TRY004
         if rule.id in seen:
             duplicates.append(rule.id)
         seen.add(rule.id)

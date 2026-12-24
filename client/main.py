@@ -36,7 +36,7 @@ def load_saved_token() -> str | None:
 
         token = keyring.get_password(_KEYRING_SERVICE, _KEYRING_USER)
         return token or None
-    except Exception:
+    except Exception:  # noqa: BLE001 — keyring: бэкенды ОС бросают разные типы
         return None
 
 
@@ -45,7 +45,7 @@ def save_token(token: str) -> None:
         import keyring
 
         keyring.set_password(_KEYRING_SERVICE, _KEYRING_USER, token)
-    except Exception:
+    except Exception:  # noqa: BLE001 — keyring: сохранение токена не должно ронять UI
         return
 
 
@@ -54,7 +54,7 @@ def delete_saved_token() -> None:
         import keyring
 
         keyring.delete_password(_KEYRING_SERVICE, _KEYRING_USER)
-    except Exception:
+    except Exception:  # noqa: BLE001 — keyring: удаление токена не должно ронять UI
         return
 
 
@@ -108,7 +108,7 @@ class MainWindow(QMainWindow):
         self.status_panel.logout_btn.clicked.connect(self._on_logout_clicked)
         self.api.set_on_unauthorized(self.handle_unauthorized)
 
-    def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
+    def closeEvent(self, event: QCloseEvent) -> None:
         if self._api_closed:
             event.accept()
             return
@@ -161,7 +161,7 @@ async def ensure_session(api: CDSSApi) -> bool:
         try:
             await api.me()
             return True
-        except Exception:
+        except Exception:  # noqa: BLE001 — любой сбой /auth/me → повторный логин
             api.set_token(None)
             delete_saved_token()
 

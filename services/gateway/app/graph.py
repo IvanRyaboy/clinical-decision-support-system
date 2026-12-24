@@ -30,8 +30,7 @@ from shared.settings import settings
 log = structlog.get_logger()
 
 INSUFFICIENT_DATA_SUMMARY = (
-    "Недостаточно клинических данных для формирования рекомендации. "
-    "Требует проверки врачом."
+    "Недостаточно клинических данных для формирования рекомендации. Требует проверки врачом."
 )
 
 GENERATE_SYSTEM_PROMPT = (
@@ -259,7 +258,8 @@ async def _post_json(url: str, payload: dict[str, Any], timeout: float = 30.0) -
         response.raise_for_status()
         data = response.json()
     if not isinstance(data, dict):
-        raise ValueError(f"Unexpected response from {url}: {data!r}")
+        # ValueError: вызывающий код ловит (httpx.HTTPError, ValueError) → 502.
+        raise ValueError(f"Unexpected response from {url}: {data!r}")  # noqa: TRY004
     return data
 
 
@@ -269,7 +269,8 @@ async def _get_json(url: str, timeout: float) -> dict[str, Any]:
         response.raise_for_status()
         data = response.json()
     if not isinstance(data, dict):
-        raise ValueError(f"Unexpected response from {url}: {data!r}")
+        # ValueError: вызывающий код ловит (httpx.HTTPError, ValueError) → 502.
+        raise ValueError(f"Unexpected response from {url}: {data!r}")  # noqa: TRY004
     return data
 
 
@@ -636,9 +637,7 @@ async def _backfill_fact_sources(
             min_score_ratio=0.0,
             **filters,
         )
-        match = next(
-            (c for c in _chunk_dicts(found) if stem in str(c.get("source")).lower()), None
-        )
+        match = next((c for c in _chunk_dicts(found) if stem in str(c.get("source")).lower()), None)
         if match is not None:
             log.info(
                 "retrieval_fact_source_backfilled",
@@ -699,9 +698,7 @@ async def node_retrieve(state: RecommendationState) -> dict[str, Any]:
                 if top_score_second > top_score_first:
                     chunks = chunks2
                 else:
-                    combined = list(chunks) + [
-                        c for c in chunks2 if c["chunk_id"] not in first_ids
-                    ]
+                    combined = list(chunks) + [c for c in chunks2 if c["chunk_id"] not in first_ids]
                     combined.sort(key=lambda c: c["score"], reverse=True)
                     chunks = combined[:_RETRIEVAL_TOP_K]
                 expanded = True
@@ -905,7 +902,7 @@ def _stream_writer():
         from langgraph.config import get_stream_writer
 
         return get_stream_writer()
-    except Exception:
+    except Exception:  # noqa: BLE001 — writer есть только внутри LangGraph stream
         return None
 
 
@@ -914,7 +911,7 @@ def _emit(writer: Any, payload: dict[str, Any]) -> None:
         return
     try:
         writer(payload)
-    except Exception:
+    except Exception:  # noqa: BLE001 — сбой emit не должен рвать граф рекомендации
         return
 
 

@@ -25,11 +25,11 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-import uvicorn  # noqa: E402
-from fastapi import FastAPI, Request  # noqa: E402
+import uvicorn
+from fastapi import FastAPI, Request
 
-from services.extraction.app.agent import FactList, build_agent  # noqa: E402
-from shared.settings import settings  # noqa: E402
+from services.extraction.app.agent import FactList, build_agent
+from shared.settings import settings
 
 TEXT = "кашель 3 дня, температура 38.5"
 CALLS = 3

@@ -40,9 +40,7 @@ def _normalize_usage(raw: Any) -> dict[str, int] | None:
     }
 
 
-async def complete_chat(
-    messages: list[dict], temperature: float = 0.2
-) -> tuple[str, dict | None]:
+async def complete_chat(messages: list[dict], temperature: float = 0.2) -> tuple[str, dict | None]:
     """Non-stream вызов. Возвращает (text, usage). Бросает LLMError."""
     if not settings.deepseek_api_key:
         raise LLMError("DEEPSEEK_API_KEY not configured")
@@ -83,35 +81,37 @@ async def _stream_chat_once(
     if include_stream_options:
         payload["stream_options"] = {"include_usage": True}
     timeout = httpx.Timeout(connect=10.0, read=120.0, write=10.0, pool=10.0)
-    async with httpx.AsyncClient(timeout=timeout) as client:
-        async with client.stream("POST", _endpoint(), headers=_headers(), json=payload) as r:
-            if r.status_code >= 400:
-                body = await r.aread()
-                raise LLMError(f"LLM stream {r.status_code}: {body[:300]!r}")
-            usage: dict[str, int] | None = None
-            async for line in r.aiter_lines():
-                if not line or not line.startswith("data:"):
-                    continue
-                data_str = line[5:].strip()
-                if data_str == "[DONE]":
-                    break
-                try:
-                    chunk = json.loads(data_str)
-                except Exception:
-                    continue
-                choices = chunk.get("choices") or []
-                if not choices:
-                    # usage-чанк: choices=[] и есть usage
-                    parsed = _normalize_usage(chunk.get("usage"))
-                    if parsed:
-                        usage = parsed
-                    continue
-                delta = choices[0].get("delta") or {}
-                # игнорируем delta.reasoning_content — берём только content
-                content = delta.get("content")
-                if content:
-                    yield ("token", content)
-            yield ("usage", usage)
+    async with (
+        httpx.AsyncClient(timeout=timeout) as client,
+        client.stream("POST", _endpoint(), headers=_headers(), json=payload) as r,
+    ):
+        if r.status_code >= 400:
+            body = await r.aread()
+            raise LLMError(f"LLM stream {r.status_code}: {body[:300]!r}")
+        usage: dict[str, int] | None = None
+        async for line in r.aiter_lines():
+            if not line or not line.startswith("data:"):
+                continue
+            data_str = line[5:].strip()
+            if data_str == "[DONE]":
+                break
+            try:
+                chunk = json.loads(data_str)
+            except Exception:  # noqa: BLE001, S112 — битый SSE-чанк пропускаем, стрим не рвём
+                continue
+            choices = chunk.get("choices") or []
+            if not choices:
+                # usage-чанк: choices=[] и есть usage
+                parsed = _normalize_usage(chunk.get("usage"))
+                if parsed:
+                    usage = parsed
+                continue
+            delta = choices[0].get("delta") or {}
+            # игнорируем delta.reasoning_content — берём только content
+            content = delta.get("content")
+            if content:
+                yield ("token", content)
+        yield ("usage", usage)
 
 
 async def stream_chat(
@@ -140,7 +140,5 @@ async def stream_chat(
             raise
         log.warning("llm_stream_options_unsupported", error=str(exc)[:300])
 
-    async for item in _stream_chat_once(
-        messages, temperature, include_stream_options=False
-    ):
+    async for item in _stream_chat_once(messages, temperature, include_stream_options=False):
         yield item

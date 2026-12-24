@@ -31,7 +31,7 @@ def _load_into_state(app: FastAPI) -> None:
     path = resolve_ruleset_path()
     try:
         ruleset = load_ruleset(str(path))
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 — fail-closed: сервис жив, ruleset=None
         log.error("ruleset_load_failed", path=str(path), error=str(exc)[:500])
         app.state.ruleset = None
         app.state.ruleset_mtime = None

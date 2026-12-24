@@ -48,7 +48,8 @@ async def health(response: Response) -> HealthStatus:
 
 @app.post("/auth/register", response_model=TokenResponse, status_code=status.HTTP_201_CREATED)
 async def register(
-    body: RegisterRequest, session: AsyncSession = Depends(get_session)
+    body: RegisterRequest,
+    session: AsyncSession = Depends(get_session),  # noqa: B008 — FastAPI Depends
 ) -> TokenResponse:
     email = _normalize_email(body.email)
     existing = (await session.exec(select(AppUser).where(AppUser.email == email))).first()
@@ -71,11 +72,16 @@ async def register(
 
 
 @app.post("/auth/login", response_model=TokenResponse)
-async def login(body: LoginRequest, session: AsyncSession = Depends(get_session)) -> TokenResponse:
+async def login(
+    body: LoginRequest,
+    session: AsyncSession = Depends(get_session),  # noqa: B008 — FastAPI Depends
+) -> TokenResponse:
     email = _normalize_email(body.email)
     user = (await session.exec(select(AppUser).where(AppUser.email == email))).first()
     password_ok = bool(user) and await run_in_threadpool(
-        verify_password, body.password, user.hashed_password  # type: ignore[union-attr]
+        verify_password,
+        body.password,
+        user.hashed_password,  # type: ignore[union-attr]
     )
     if user is None or not password_ok or not user.is_active:
         raise HTTPException(
@@ -87,5 +93,7 @@ async def login(body: LoginRequest, session: AsyncSession = Depends(get_session)
 
 
 @app.get("/auth/me")
-async def me(payload: dict[str, Any] = Depends(get_current_user)) -> dict[str, str]:
+async def me(
+    payload: dict[str, Any] = Depends(get_current_user),  # noqa: B008 — FastAPI Depends
+) -> dict[str, str]:
     return {"user_id": payload["sub"], "email": payload.get("email", "")}

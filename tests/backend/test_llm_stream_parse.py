@@ -12,15 +12,12 @@ from services.gateway.app import llm as llm_module
 from services.gateway.app.llm import stream_chat
 from shared.settings import settings
 
-SSE_BODY = "\n".join(
-    [
-        'data: {"choices":[{"delta":{"reasoning_content":"internal thoughts"}}]}',
-        'data: {"choices":[{"delta":{"content":"Привет"}}]}',
-        'data: {"choices":[{"delta":{"content":" мир"}}]}',
-        'data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}}',
-        "data: [DONE]",
-        "",
-    ]
+SSE_BODY = (
+    'data: {"choices":[{"delta":{"reasoning_content":"internal thoughts"}}]}\n'
+    'data: {"choices":[{"delta":{"content":"Привет"}}]}\n'
+    'data: {"choices":[{"delta":{"content":" мир"}}]}\n'
+    'data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}}\n'
+    "data: [DONE]\n"
 )
 
 
@@ -71,9 +68,7 @@ async def test_stream_chat_parses_tokens_and_usage(monkeypatch: pytest.MonkeyPat
     usages = [value for kind, value in items if kind == "usage"]
     assert tokens == ["Привет", " мир"]
     assert "internal thoughts" not in "".join(str(token) for token in tokens)
-    assert usages == [
-        {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12}
-    ]
+    assert usages == [{"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12}]
 
 
 async def test_stream_chat_retries_without_stream_options(
@@ -109,14 +104,7 @@ async def test_stream_chat_retries_without_stream_options(
 
 
 async def test_empty_choices_does_not_index(monkeypatch: pytest.MonkeyPatch) -> None:
-    body = "\n".join(
-        [
-            'data: {"choices":[]}',
-            'data: {"choices":[{"delta":{"content":"ok"}}]}',
-            "data: [DONE]",
-            "",
-        ]
-    )
+    body = 'data: {"choices":[]}\ndata: {"choices":[{"delta":{"content":"ok"}}]}\ndata: [DONE]\n'
 
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(

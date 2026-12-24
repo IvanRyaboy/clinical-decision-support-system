@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import uuid4
 
@@ -113,7 +113,7 @@ def test_get_current_user_accepts_valid_token() -> None:
 
 
 def test_get_current_user_reads_sub_claim() -> None:
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     token = jwt.encode(
         {
             "sub": "sub-user",

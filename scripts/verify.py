@@ -15,6 +15,7 @@ CRB-65, age-aware retrieval, population-фильтр), PII masking.
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 import os
 import sys
@@ -190,17 +191,19 @@ def check_gateway(token: str | None) -> None:
 def check_stream(token: str | None) -> None:
     print("=== 5. SSE /recommend/stream ===")
     events: list[str] = []
-    with httpx.Client(timeout=60.0) as client:
-        with client.stream(
+    with (
+        httpx.Client(timeout=60.0) as client,
+        client.stream(
             "POST",
             f"{GATEWAY}/recommend/stream",
             json={"patient_id": PATIENT_ID, "text": TEXT},
             headers=_auth_headers(token),
-        ) as r:
-            assert r.status_code == 200, f"stream -> {r.status_code}"
-            for line in r.iter_lines():
-                if line.startswith("event:"):
-                    events.append(line.split(":", 1)[1].strip())
+        ) as r,
+    ):
+        assert r.status_code == 200, f"stream -> {r.status_code}"
+        for line in r.iter_lines():
+            if line.startswith("event:"):
+                events.append(line.split(":", 1)[1].strip())
     assert "error" not in events, f"stream вернул error: {events}"
     assert "step" in events and "token" in events and events[-1] == "done", events
     ok(f"events: {len(events)}, последнее={events[-1]}")
@@ -223,7 +226,7 @@ def check_audit() -> None:
         assert r.status_code == 200, f"audit /events -> {r.status_code}"
         events = r.json()  # от новых к старым
     assert events[0]["action"] == "verify_probe", events[0]["action"]
-    for newer, older in zip(events, events[1:]):
+    for newer, older in itertools.pairwise(events):
         assert newer["prev_hash"] == older["hash"], f"цепочка разорвана на id={newer['id']}"
     for event in events:
         expected = hashlib.sha256(
@@ -339,16 +342,17 @@ def _parse_sse_events(lines: list[str]) -> list[tuple[str, dict]]:
 def check_streaming(token: str | None) -> None:
     print("=== 10. SSE streaming ===")
     lines: list[str] = []
-    with httpx.Client(timeout=60.0) as client:
-        with client.stream(
+    with (
+        httpx.Client(timeout=60.0) as client,
+        client.stream(
             "POST",
             f"{GATEWAY}/recommend/stream",
             json={"patient_id": PATIENT_ID, "text": "кашель"},
             headers=_auth_headers(token),
-        ) as r:
-            assert r.status_code == 200, f"stream -> {r.status_code}"
-            for line in r.iter_lines():
-                lines.append(line)
+        ) as r,
+    ):
+        assert r.status_code == 200, f"stream -> {r.status_code}"
+        lines.extend(r.iter_lines())
     events = _parse_sse_events(lines)
     names = [name for name, _ in events]
     if "error" in names:
@@ -473,9 +477,7 @@ def check_rules_cases(token: str | None) -> None:
             bp_pair = {"hypertensive-crisis", "hypertensive-urgency"}
             if len(bp_pair & set(expected_ids)) == 1:
                 for other in bp_pair - set(expected_ids):
-                    assert other not in rule_ids, (
-                        f"{other} must not fire for '{text}': {rule_ids}"
-                    )
+                    assert other not in rule_ids, f"{other} must not fire for '{text}': {rule_ids}"
             if expect_critical:
                 assert any(hit.get("severity") == "critical" for hit in hits), (
                     f"expected critical hit for '{text}'; got severities "
@@ -718,9 +720,7 @@ def check_patient_context(token: str | None) -> None:
 
         # 14.15: неизвестный возраст + гипертонический криз — fallback по низкому score.
         recommend(unknown, "АД 200/120, головная боль")
-        ids = found_ids(
-            "АД 200/120 гипертонический криз головная боль", ["both", "adult"]
-        )
+        ids = found_ids("АД 200/120 гипертонический криз головная боль", ["both", "adult"])
         assert "hypertensive-crisis-001" in ids or "htn-crisis-001" in ids, (
             f"crisis chunk not found with adult fallback: {ids}"
         )
@@ -742,8 +742,7 @@ def check_patient_context(token: str | None) -> None:
         recommend(PATIENT_ID, "АД 200/120, головная боль")
         payload = last_recommendation_payload(PATIENT_ID)
         assert payload.get("expanded_search") is False, (
-            "adult should not expand_search (fallback_population=None for age>=18): "
-            f"{payload}"
+            f"adult should not expand_search (fallback_population=None for age>=18): {payload}"
         )
         ok("adult: expanded_search=False, no unnecessary expansion")
 
@@ -825,9 +824,9 @@ def check_patient_context(token: str | None) -> None:
         assert {"pneumonia-crb65-001", "pneumonia-hosp-001"} & set(ids), ids
         body = recommend(PATIENT_ID, pneumonia_query)
         assert antibiotics in {h["rule_id"] for h in body["rule_hits"]}, body["rule_hits"]
-        assert "Синтетическая сводка CDSS: Внебольничная пневмония" in body["sources"], (
-            body["sources"]
-        )
+        assert "Синтетическая сводка CDSS: Внебольничная пневмония" in body["sources"], body[
+            "sources"
+        ]
         missing = last_recommendation_payload(PATIENT_ID)["rules_with_missing_sources"]
         assert antibiotics not in missing, f"pneumonia source still missing: {missing}"
         ok("pneumonia retrieval for adult: source found")

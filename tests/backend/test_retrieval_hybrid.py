@@ -82,5 +82,5 @@ async def test_rrf_differs_from_dense_only(client: AsyncQdrantClient) -> None:
     )
     fused = await store.query_hybrid(client, _vector(1.0, 0.0), term, top_k=3)
 
-    assert [p.payload["chunk_id"] for p in dense_only.points][0] == "dense-best"
+    assert dense_only.points[0].payload["chunk_id"] == "dense-best"
     assert fused[0].payload["chunk_id"] == "sparse-match"

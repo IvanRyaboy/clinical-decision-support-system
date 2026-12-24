@@ -32,7 +32,8 @@ async def health(response: Response) -> HealthStatus:
 
 @app.post("/event", response_model=AuditEventOut)
 async def create_event(
-    body: AuditEventIn, session: AsyncSession = Depends(get_session)
+    body: AuditEventIn,
+    session: AsyncSession = Depends(get_session),  # noqa: B008 — FastAPI Depends
 ) -> AuditEventOut:
     # Блокировка живёт до конца транзакции (commit).
     await session.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": CHAIN_LOCK_KEY})
@@ -61,7 +62,7 @@ async def create_event(
 @app.get("/events", response_model=list[AuditEventOut])
 async def list_events(
     limit: int = Query(default=50, ge=1, le=1000),
-    session: AsyncSession = Depends(get_session),
+    session: AsyncSession = Depends(get_session),  # noqa: B008 — FastAPI Depends
 ) -> list[AuditEventOut]:
     rows = (
         await session.exec(select(AuditEvent).order_by(col(AuditEvent.id).desc()).limit(limit))

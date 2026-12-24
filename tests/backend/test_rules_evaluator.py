@@ -10,7 +10,9 @@ from services.rules.app.dsl import RuleCondition, Ruleset, load_ruleset
 from services.rules.app.evaluator import _match_condition, _parse_bp, evaluate
 from shared.schemas import ClinicalFact
 
-RULESET = load_ruleset(str(Path(__file__).resolve().parents[2] / "data" / "rules" / "rules_v1.json"))
+RULESET = load_ruleset(
+    str(Path(__file__).resolve().parents[2] / "data" / "rules" / "rules_v1.json")
+)
 
 
 def _fact(
@@ -112,9 +114,7 @@ CHILD_INFO = "fever-child-info"
 KAWASAKI = "fever-child-kawasaki"
 
 
-def _child_fever(
-    age: int | None, *, months: float | None = None, days: float | str | None = None
-):
+def _child_fever(age: int | None, *, months: float | None = None, days: float | str | None = None):
     facts = [_fact("body_temperature", value=38.5)]
     if days is not None:
         facts.append(_fact("fever_duration_days", value=days))

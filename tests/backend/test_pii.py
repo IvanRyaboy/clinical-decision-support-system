@@ -292,6 +292,7 @@ async def test_audit_gets_counters_only(sent_posts: list[tuple[str, str]]) -> No
     for url, body in sent_posts:
         assert not any(fragment in body for fragment in PII_FRAGMENTS), url
 
+
 async def test_stream_sends_only_masked_text_to_neighbours(
     sent_posts: list[tuple[str, str]],
 ) -> None:

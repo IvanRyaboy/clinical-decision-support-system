@@ -108,7 +108,9 @@ _needs_llm = pytest.mark.skipif(
 async def _real_facts(text: str) -> dict[str, list]:
     facts, _ = await extract_facts(text)
     facts = apply_canonicalization(facts)
-    print(f"{text!r} -> {[(f.canonical_entity, f.value, f.unit, f.assertion_status) for f in facts]}")
+    print(
+        f"{text!r} -> {[(f.canonical_entity, f.value, f.unit, f.assertion_status) for f in facts]}"
+    )
     by_name: dict[str, list] = {}
     for fact in facts:
         by_name.setdefault(fact.canonical_entity, []).append(fact)
@@ -177,9 +179,7 @@ async def test_real_llm_no_patient_age_from_limits_or_durations(text: str):
 @_needs_llm
 async def test_real_llm_newborn_without_number_is_not_adult():
     facts = await _real_facts("новорождённый, кашель")
-    assert all(
-        f.value is None or float(f.value) < 1 for f in facts.get("patient_age", [])
-    ), facts
+    assert all(f.value is None or float(f.value) < 1 for f in facts.get("patient_age", [])), facts
 
 
 @pytest.mark.integration_llm

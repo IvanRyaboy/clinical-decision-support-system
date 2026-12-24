@@ -35,9 +35,7 @@ def test_invalid_op_is_validation_error() -> None:
     ],
 )
 def test_bp_ops_are_accepted(op: str, value: int | str) -> None:
-    condition = RuleCondition.model_validate(
-        {"fact": "blood_pressure", "op": op, "value": value}
-    )
+    condition = RuleCondition.model_validate({"fact": "blood_pressure", "op": op, "value": value})
     assert condition.op == op
     assert condition.value == value
 

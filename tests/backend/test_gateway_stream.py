@@ -219,7 +219,9 @@ def _assert_stream_contract(events: list[tuple[str, dict[str, Any]]]) -> None:
     # merge_patient_context — внутренний узел, своего step у него нет.
     assert steps == ["extract", "rules", "retrieve", "generate"]
     generate_at = next(
-        i for i, (name, data) in enumerate(events) if name == "step" and data.get("node") == "generate"
+        i
+        for i, (name, data) in enumerate(events)
+        if name == "step" and data.get("node") == "generate"
     )
     token_indexes = [i for i, (name, _) in enumerate(events) if name == "token"]
     assert token_indexes, events
@@ -268,9 +270,7 @@ def _spy_posts(monkeypatch: pytest.MonkeyPatch) -> dict[str, dict[str, Any]]:
     return sent
 
 
-def _set_patient(
-    monkeypatch: pytest.MonkeyPatch, response: _FakeResponse | Exception
-) -> None:
+def _set_patient(monkeypatch: pytest.MonkeyPatch, response: _FakeResponse | Exception) -> None:
     mocked_get = httpx.AsyncClient.get
 
     async def fake_get(self: httpx.AsyncClient, url: Any, *args: Any, **kwargs: Any):
@@ -1087,8 +1087,12 @@ _RULE_SOURCE = "Источник adult-pneumonia"
 
 def _set_rule_hits(monkeypatch: pytest.MonkeyPatch, *rule_ids: str) -> None:
     hits = [
-        {"rule_id": rule_id, "severity": "info", "explanation": "Пневмония.",
-         "sources": [_RULE_SOURCE, "Источник child-pneumonia"]}
+        {
+            "rule_id": rule_id,
+            "severity": "info",
+            "explanation": "Пневмония.",
+            "sources": [_RULE_SOURCE, "Источник child-pneumonia"],
+        }
         for rule_id in rule_ids
     ]
     monkeypatch.setattr(f"{__name__}.RULE_HITS", hits)
@@ -1159,11 +1163,18 @@ async def test_unavailable_rule_source_stays_missing(
 
 
 def _set_topic_facts(monkeypatch: pytest.MonkeyPatch, *facts: tuple[str, str, str]) -> None:
-    monkeypatch.setattr(f"{__name__}.EXTRACT_FACTS", [
-        {"entity": entity, "canonical_entity": canonical, "assertion_status": status,
-         "confidence": 0.9}
-        for entity, canonical, status in facts
-    ])
+    monkeypatch.setattr(
+        f"{__name__}.EXTRACT_FACTS",
+        [
+            {
+                "entity": entity,
+                "canonical_entity": canonical,
+                "assertion_status": status,
+                "confidence": 0.9,
+            }
+            for entity, canonical, status in facts
+        ],
+    )
 
 
 async def test_fact_backfill_adds_topics_without_rule(
@@ -1185,7 +1196,10 @@ async def test_fact_backfill_adds_topics_without_rule(
     await _recommend(client)
 
     assert [c["chunk_id"] for c in (await _snapshot())["retrieved"]] == [
-        "fever-1", "fever-2", "Кашель у детей", "Парацетамол (дети)",
+        "fever-1",
+        "fever-2",
+        "Кашель у детей",
+        "Парацетамол (дети)",
     ]
     main_search, *backfills = requests
     assert [r["query"] for r in backfills] == ["кашель", "парацетамол"]
@@ -1243,8 +1257,9 @@ def _live_gateway_url() -> str:
 async def test_recommend_stream_real_llm(token: str) -> None:
     timeout = httpx.Timeout(15.0)
     events: list[tuple[str, dict[str, Any]]] = []
-    async with httpx.AsyncClient(timeout=timeout) as client:
-        async with client.stream(
+    async with (
+        httpx.AsyncClient(timeout=timeout) as client,
+        client.stream(
             "POST",
             f"{_live_gateway_url()}/recommend/stream",
             json={
@@ -1252,16 +1267,19 @@ async def test_recommend_stream_real_llm(token: str) -> None:
                 "text": "кашель 3 дня, температура 38.5",
             },
             headers={"Authorization": f"Bearer {token}"},
-        ) as response:
-            assert response.status_code == 200
-            lines: list[str] = []
-            async for line in response.aiter_lines():
-                lines.append(line)
+        ) as response,
+    ):
+        assert response.status_code == 200
+        lines: list[str] = []
+        async for line in response.aiter_lines():
+            lines.append(line)
     events = _parse_sse(lines)
     names = [name for name, _ in events]
     assert "error" not in names, events
     generate_at = next(
-        i for i, (name, data) in enumerate(events) if name == "step" and data.get("node") == "generate"
+        i
+        for i, (name, data) in enumerate(events)
+        if name == "step" and data.get("node") == "generate"
     )
     token_indexes = [i for i, (name, _) in enumerate(events) if name == "token"]
     assert token_indexes

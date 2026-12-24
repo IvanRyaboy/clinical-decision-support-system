@@ -45,7 +45,7 @@ class AuditPanel(QWidget):
         self._timer.timeout.connect(lambda: asyncio.create_task(self.refresh()))
         self._timer.start()
 
-    def showEvent(self, event: QShowEvent) -> None:  # noqa: N802
+    def showEvent(self, event: QShowEvent) -> None:
         super().showEvent(event)
         QTimer.singleShot(0, lambda: asyncio.create_task(self.refresh()))
 
@@ -70,7 +70,7 @@ class AuditPanel(QWidget):
         try:
             events = await self.api.get_audit_events(50)
             self._fill_table(events)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 — UI: показать ошибку, не ронять окно
             self.table.setRowCount(1)
             self.table.setItem(0, 0, QTableWidgetItem(f"Ошибка: {exc}"))
             for col in range(1, len(_COLUMNS)):

@@ -172,7 +172,7 @@ class RecommendPanel(QWidget):
             payload = await self.api.recommend(patient_id, text)
             self.summary_edit.setPlainText(_format_recommendation(payload))
             self._show_sources(payload.get("sources") or [])
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 — UI: показать ошибку recommend, не ронять окно
             self.summary_edit.setPlainText(_format_error(exc))
         finally:
             self._set_busy(False)
@@ -213,7 +213,7 @@ class RecommendPanel(QWidget):
                         text = f"{text}\n\n{_REVIEW_NOTICE}"
                     self.summary_edit.setPlainText(text)
                     self._show_sources(data.get("sources") or [])
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 — UI: показать ошибку stream, не ронять окно
             message = _format_error(exc)
             self.summary_edit.setPlainText(message)
             self.stream_log.append(f"→ error: {message}")

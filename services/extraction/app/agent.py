@@ -118,7 +118,7 @@ def _usage_dict(result: Any) -> tuple[dict | None, int | None]:
             "total_tokens": total,
         }
         return usage, getattr(u, "requests", None)
-    except Exception:
+    except Exception:  # noqa: BLE001 — usage опционален: сбой разбора не валит extract
         return None, None
 
 

@@ -99,7 +99,7 @@ class RegisterDialog(QDialog):
             self.accept()
         except (UnauthorizedError, httpx.HTTPStatusError, httpx.RequestError) as exc:
             self.error_label.setText(_error_text(exc))
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 — UI: любая ошибка регистрации на форме
             self.error_label.setText(_error_text(exc))
         finally:
             self.password_edit.clear()
@@ -162,7 +162,7 @@ class LoginDialog(QDialog):
             self.accept()
         except (UnauthorizedError, httpx.HTTPStatusError, httpx.RequestError) as exc:
             self.error_label.setText(_error_text(exc))
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 — UI: любая ошибка входа на форме
             self.error_label.setText(_error_text(exc))
         finally:
             self.password_edit.clear()

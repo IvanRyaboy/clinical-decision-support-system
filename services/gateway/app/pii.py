@@ -97,9 +97,7 @@ _PERSON_PATTERNS = {
     # Иван Иванов
     "name_surname": rf"\b{_NOT_NAME}{_WORD}{_SP}{_NOT_DRUG}{_SURNAME}\b",
     # Иванов Иван
-    "surname_name": (
-        rf"\b{_NOT_NAME}(?:{_SURNAME}|{_SURNAME_WITH_NAME}){_SP}{_FIRST_NAMES}\b"
-    ),
+    "surname_name": (rf"\b{_NOT_NAME}(?:{_SURNAME}|{_SURNAME_WITH_NAME}){_SP}{_FIRST_NAMES}\b"),
     # Иван Бойко
     "name_surname_listed": rf"\b{_FIRST_NAMES}{_SP}{_SURNAME_WITH_NAME}\b",
     # пациент Иванов

@@ -7,7 +7,7 @@ import pytest
 pytest.importorskip("PySide6")
 pytest.importorskip("qasync")
 
-from client.widgets.recommend_panel import _format_recommendation, _render_sources  # noqa: E402
+from client.widgets.recommend_panel import _format_recommendation, _render_sources
 
 
 def test_render_sources_lists_every_source() -> None:

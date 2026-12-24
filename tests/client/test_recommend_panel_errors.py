@@ -10,10 +10,10 @@ pytest.importorskip("PySide6")
 pytest.importorskip("qasync")
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtWidgets import QApplication  # noqa: E402
+from PySide6.QtWidgets import QApplication
 
-from client.api import APIError, UnauthorizedError  # noqa: E402
-from client.widgets.recommend_panel import RecommendPanel, _format_error  # noqa: E402
+from client.api import APIError, UnauthorizedError
+from client.widgets.recommend_panel import RecommendPanel, _format_error
 
 PII_MESSAGE = "Не удалось обработать запрос: система защиты персональных данных недоступна."
 

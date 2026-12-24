@@ -1,6 +1,6 @@
 import json
 from collections.abc import AsyncIterator
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -61,9 +61,7 @@ def _thread_config(patient_id: str | UUID, *, emit_tokens: bool = False) -> dict
     return {"configurable": {"thread_id": str(patient_id), "emit_tokens": emit_tokens}}
 
 
-def _masked_state(
-    body: RecommendationRequest, user: CurrentUser
-) -> RecommendationState:
+def _masked_state(body: RecommendationRequest, user: CurrentUser) -> RecommendationState:
     """Начальный state с уже замаскированным текстом; PIIMaskingError — до запуска графа."""
     state = initial_state(body.patient_id, body.text, actor_id=user.user_id, actor_email=user.email)
     state["masked_text"], state["pii_stats"] = mask_for_llm(body.text)
@@ -84,7 +82,7 @@ def recommendation_from_state(
         rule_hits=[RuleHit.model_validate(item) for item in state.get("rule_hits") or []],
         sources=sources,
         requires_review=bool(state.get("requires_review")),
-        generated_at=datetime.now(timezone.utc),
+        generated_at=datetime.now(UTC),
         usage=usage,
         ruleset_version=state.get("ruleset_version"),
         patient_age=state.get("patient_age"),
@@ -163,7 +161,7 @@ async def health() -> HealthStatus:
 @app.post("/recommend", response_model=Recommendation)
 async def recommend(
     body: RecommendationRequest,
-    user: CurrentUser = Depends(get_current_user),
+    user: CurrentUser = Depends(get_current_user),  # noqa: B008 — FastAPI Depends
 ) -> Recommendation:
     log.info("recommend", user_id=user.user_id)
     state_in = _masked_state(body, user)
@@ -182,7 +180,7 @@ async def recommend(
 @app.post("/recommend/stream")
 async def recommend_stream(
     body: RecommendationRequest,
-    user: CurrentUser = Depends(get_current_user),
+    user: CurrentUser = Depends(get_current_user),  # noqa: B008 — FastAPI Depends
 ) -> EventSourceResponse:
     """SSE. Только POST: текст заметки не должен попадать в URL."""
     log.info("recommend_stream", user_id=user.user_id)
@@ -228,10 +226,7 @@ async def recommend_stream(
                         merged.update(node_update)
                     if node_name in _PARALLEL_BEFORE_RULES:
                         finished_before_rules.add(node_name)
-                        if (
-                            not rules_step_sent
-                            and finished_before_rules == _PARALLEL_BEFORE_RULES
-                        ):
+                        if not rules_step_sent and finished_before_rules == _PARALLEL_BEFORE_RULES:
                             yield _sse("step", {"node": "rules"})
                             rules_step_sent = True
                     next_step = _NEXT_STEP_AFTER.get(node_name)

@@ -46,7 +46,7 @@ class StatusPanel(QWidget):
         self._timer.timeout.connect(lambda: asyncio.create_task(self.refresh()))
         self._timer.start()
 
-    def showEvent(self, event: QShowEvent) -> None:  # noqa: N802
+    def showEvent(self, event: QShowEvent) -> None:
         super().showEvent(event)
         # show() может прийти до loop.run_forever(); откладываем refresh на тик Qt.
         QTimer.singleShot(0, lambda: asyncio.create_task(self.refresh()))
@@ -57,7 +57,7 @@ class StatusPanel(QWidget):
         self._refreshing = True
         try:
             statuses = await self.api.health_all()
-        except Exception:
+        except Exception:  # noqa: BLE001 — health UI: любой сбой = все сервисы down
             statuses = {name: False for name in SERVICE_PORTS}
         finally:
             self._refreshing = False
