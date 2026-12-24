@@ -192,14 +192,14 @@ Gateway собирает рекомендацию узлом `node_generate`. Р
 
 ### Корпус и ingest
 
-Корпус — `data/guidelines/synthetic_v1.jsonl` (24 чанка по 200–500 символов), лежит в git.
+Корпус — `data/guidelines/synthetic_v1.jsonl` (25 чанков по 200–500 символов), лежит в git.
 Поля: `id`, `source`, `section`, `text`, `population` (см. «Population tags»).
 
 ```bash
 docker compose build                 # после обновления кода фазы 7: новые зависимости
 docker compose up -d
 docker compose run --rm retrieval python scripts/ingest_guidelines.py
-# Ingested 24 chunks into guidelines, dim=384
+# Ingested 25 chunks into guidelines, dim=384
 ```
 
 `data/` и `scripts/` уже смонтированы в контейнеры, дополнительный `-v` не нужен.
@@ -208,7 +208,7 @@ docker compose run --rm retrieval python scripts/ingest_guidelines.py
 не создаёт дублей (point id — UUID, выведенный из `id` чанка). Удалённые из файла чанки остаются
 в Qdrant, пока не выполнить `... ingest_guidelines.py --recreate`. При обновлении с версии до 10d
 `--recreate` обязателен: иначе останутся старые `paracetamol-001`, `ibuprofen-001`, `asthma-001`
-(27 точек вместо 24).
+(28 точек вместо 25).
 
 ### Population tags
 
@@ -229,7 +229,7 @@ docker compose run --rm retrieval python scripts/ingest_guidelines.py
 
 | population | чанки |
 |---|---|
-| `child` (5) | `cough-child-001`, `pneumonia-child-001`, `paracetamol-child-001`, `ibuprofen-child-001`, `asthma-child-001` |
+| `child` (6) | `fever-child-001`, `cough-child-001`, `pneumonia-child-001`, `paracetamol-child-001`, `ibuprofen-child-001`, `asthma-child-001` |
 | `adult` (15) | `fever-adult-001`, `fever-adult-002`, `arvi-001`, `cough-adult-001`, `pneumonia-crb65-001`, `pneumonia-hosp-001`, `htn-crisis-001`, `bp-norms-001`, `acs-001`, `acs-002`, `hypertensive-crisis-001`, `hypertension-001`, `paracetamol-adult-001`, `ibuprofen-adult-001`, `asthma-adult-001` |
 | `both` (4) | `aspirin-001`, `dyspnea-001`, `antibiotics-arvi-001`, `mono-001` |
 
@@ -239,6 +239,8 @@ docker compose run --rm retrieval python scripts/ingest_guidelines.py
 - `aspirin-001` остаётся `both`: противопоказание детям (синдром Рея) важно для обеих групп.
 - `arvi-001` — `adult` (источник «ОРВИ у взрослых»).
 - `pneumonia-child-001` — признаки пневмонии и показания к госпитализации у детей.
+- `fever-child-001` («Лихорадка у детей») — тактика по возрасту и красные флаги; детский источник
+  для `fever-derived`.
 
 ### Unknown-age fallback
 
@@ -312,6 +314,16 @@ docker compose run --rm retrieval python scripts/ingest_guidelines.py
 фильтр population и исключения по возрасту → порог релевантности → до 5 чанков → в промпт generate как JSON (`source`, `section`, `text` до 500 символов) →
 уникальные `source` в `Recommendation.sources` (и в SSE-событии `done`).
 
+**Добор источника правила.** В query попадают только два первых `explanation`, и при нескольких
+жалобах один из диагнозов может не пройти порог: «пневмония, кашель, температура 38.5» у взрослого
+возвращала только чанки про лихорадку и кашель. Если у сработавшего правила нет ни одного из его
+`sources` среди найденных, gateway делает дополнительный поиск (`input_text` + `explanation` этого
+правила, `top_k=10`, `min_score_ratio=0`) и добавляет один первый подходящий чанк (лог
+`retrieval_rule_source_backfilled`). Возрастные фильтры те же, что у основного поиска; если
+CRB-65 не сработал, чанки с названиями шкал не добираются. Поэтому чанков в промпте может быть
+больше пяти. Основной запрос и порог 0.40 не менялись: снижение порога до 0.25 добавляло на
+20 тестовых сценариях около 74% чанков.
+
 Retrieval — best-effort: если Qdrant или сервис недоступен, `/recommend` отвечает 200 с
 `sources=[]`, в логах `"event": "retrieval_failed"`. Узел retrieve вызывается, только если есть
 факты или сработавшие правила.
@@ -358,27 +370,32 @@ Invoke-RestMethod -Method Post http://127.0.0.1:8003/search -ContentType 'applic
 - Версионирование: `ruleset_version` в Ruleset; `rule.version` в каждом hit; в аудит `recommendation_completed` пишется `rule_evaluation {ruleset_version, hit_count, hits: [{rule_id, rule_version, severity}]}`.
 - Как добавить правило: (1) добавить в `rules_v1.json`, (2) если нужна новая `canonical_entity` — добавить алиасы в `canonical.py`, (3) перезапуск `docker compose restart rules` (простой путь; bind mount обновит файл, сервис перечитает его при следующем `/health`/`/evaluate`/`/rules`, если изменился mtime), (4) добавить unit-тест в `test_rules_evaluator.py` и смоук-кейс в `verify.py`, (5) обновить README (таблица правил).
 
+В колонке `sources` опущен префикс «Синтетическая сводка CDSS: ».
+
 | id | severity | condition summary | sources |
 |---|---|---|---|
-| `paracetamol-liver-critical` | critical | парацетамол + печёночная недостаточность | Синтетическая сводка CDSS: Парацетамол |
-| `ibuprofen-gi-critical` | critical | ибупрофен + ЖКТ-кровотечение | Синтетическая сводка CDSS: Ибупрофен |
-| `hypoxia-hospitalization` | critical | SpO2 < 93% | Синтетическая сводка CDSS: Одышка |
-| `fever-derived` | info | `body_temperature` ≥ 38.0 → `fever_present` | Синтетическая сводка CDSS: Лихорадка у взрослых |
-| `fever-prolonged-info` | info | `fever_present` | Синтетическая сводка CDSS: Лихорадка у взрослых |
-| `uri-no-antibiotics-warning` | warning | ОРВИ + антибиотик | Синтетическая сводка CDSS: ОРВИ |
-| `pneumonia-antibiotics-info` | info | диагноз пневмония | Синтетическая сводка CDSS: Пневмония |
-| `fever-cough-workup-info` | info | `fever_present` + кашель | Синтетическая сводка CDSS: Кашель; Пневмония |
-| `aspirin-reye-info` | info | аспирин | Синтетическая сводка CDSS: Аспирин |
-| `hypertensive-crisis` | critical | SBP ≥ 180 OR DBP ≥ 120, priority 0 | Синтетическая сводка CDSS: Гипертонический криз |
-| `hypertensive-urgency` | warning | (SBP ≥ 160 OR DBP ≥ 100) AND (SBP < 180 AND DBP < 120), priority 15 | Синтетическая сводка CDSS: Гипертония |
-| `crb65-confusion` | info | derived: пневмония + возраст ≥ 18 + `confusion` → `crb65_confusion`, priority 8 | Синтетическая сводка CDSS: Пневмония |
-| `crb65-rr-high` | info | derived: пневмония + возраст ≥ 18 + `respiratory_rate` ≥ 30 → `crb65_rr_high`, priority 8 | Синтетическая сводка CDSS: Пневмония |
-| `crb65-hypotension` | info | derived: пневмония + возраст ≥ 18 + (SBP < 90 OR DBP ≤ 60) → `crb65_hypotension`, priority 8 | Синтетическая сводка CDSS: Пневмония |
-| `crb65-age-65` | info | derived: пневмония + `patient_age` ≥ 65 → `crb65_age_65`, priority 8 | Синтетическая сводка CDSS: Пневмония |
-| `pneumonia-crb65-score-1` | warning | пневмония + возраст ≥ 18 + ровно 1 компонент CRB-65, priority 12 | Синтетическая сводка CDSS: Пневмония |
-| `pneumonia-crb65-score-2-plus` | critical | пневмония + возраст ≥ 18 + 2 и более компонентов CRB-65, priority 5 | Синтетическая сводка CDSS: Пневмония |
+| `paracetamol-liver-critical` | critical | парацетамол + печёночная недостаточность | Парацетамол (взрослые); Парацетамол (дети) |
+| `ibuprofen-gi-critical` | critical | ибупрофен + ЖКТ-кровотечение | Ибупрофен (взрослые); Ибупрофен (дети) |
+| `hypoxia-hospitalization` | critical | SpO2 < 93% | Одышка |
+| `fever-derived` | info | `body_temperature` ≥ 38.0 → `fever_present` | Лихорадка у взрослых; Лихорадка у детей |
+| `fever-prolonged-info` | info | `fever_present` | Лихорадка у взрослых |
+| `uri-no-antibiotics-warning` | warning | ОРВИ + антибиотик | Антибиотики при ОРВИ |
+| `pneumonia-antibiotics-info` | info | диагноз пневмония | Внебольничная пневмония; Пневмония (дети) |
+| `fever-cough-workup-info` | info | `fever_present` + кашель | Кашель у взрослых; Кашель у детей; Внебольничная пневмония; Пневмония (дети) |
+| `aspirin-reye-info` | info | аспирин | Ацетилсалициловая кислота |
+| `hypertensive-crisis` | critical | SBP ≥ 180 OR DBP ≥ 120, priority 0 | Гипертонический криз |
+| `hypertensive-urgency` | warning | (SBP ≥ 160 OR DBP ≥ 100) AND (SBP < 180 AND DBP < 120), priority 15 | Гипертония |
+| `crb65-confusion` | info | derived: пневмония + возраст ≥ 18 + `confusion` → `crb65_confusion`, priority 8 | Внебольничная пневмония |
+| `crb65-rr-high` | info | derived: пневмония + возраст ≥ 18 + `respiratory_rate` ≥ 30 → `crb65_rr_high`, priority 8 | Внебольничная пневмония |
+| `crb65-hypotension` | info | derived: пневмония + возраст ≥ 18 + (SBP < 90 OR DBP ≤ 60) → `crb65_hypotension`, priority 8 | Внебольничная пневмония |
+| `crb65-age-65` | info | derived: пневмония + `patient_age` ≥ 65 → `crb65_age_65`, priority 8 | Внебольничная пневмония |
+| `pneumonia-crb65-score-1` | warning | пневмония + возраст ≥ 18 + ровно 1 компонент CRB-65, priority 12 | Внебольничная пневмония |
+| `pneumonia-crb65-score-2-plus` | critical | пневмония + возраст ≥ 18 + 2 и более компонентов CRB-65, priority 5 | Внебольничная пневмония |
 
-Всего 17 правил, `ruleset_version` 0.9.4.
+Всего 17 правил, `ruleset_version` 0.9.5.
+
+`sources` — точные `source`-строки корпуса. У правил, не зависящих от возраста, перечислены оба
+варианта; пациенту достаётся тот, что прошёл фильтр `population`.
 
 Тексты двух правил не зависят от возраста:
 
@@ -516,23 +533,25 @@ Invoke-RestMethod -Method Post http://127.0.0.1:8003/search -ContentType 'applic
 - В audit `recommendation_completed`: `age_source` (`fhir` | `text` | `none`), `age_conflict`.
 - Закрывает дефект 10c: «мальчик 5 лет» вне реестра больше не считается взрослым (CRB-65 не
   срабатывает, population `child`).
+- С v0.9.4 возраст из текста по-прежнему участвует в CRB-65, но помечается: в user-message
+  generate передаётся `age_source`, и при `"text"` system prompt просит написать в `summary`
+  «Возраст указан по тексту (<значение>); требует подтверждения». Это soft-prompt; в
+  fallback-шаблоне строка добавляется кодом. При `"fhir"` оговорки нет.
 
-### Rule→source attribution (v0.9.3)
+### Rule→source attribution (v0.9.4)
 
 - `RuleHit.sources` — это `rule.sources` из `rules_v1.json` как есть; виден в `/recommend` и в SSE
   `done.hits`.
-- `rules_v1.json` называет тему («…: Пневмония»), а в корпусе у части тем другие или раздельные по
-  возрасту названия («Внебольничная пневмония», «Пневмония (дети)»). Gateway сопоставляет их по
-  явной таблице `_RULE_SOURCE_ALIASES` (`graph.py`). В промпт уходят только названия, дословно
-  присутствующие в retrieved. Новое правило или переименование source — проверьте таблицу
-  (`test_every_rule_source_exists_in_corpus`).
+- `sources` в `rules_v1.json` дословно совпадают с `source` корпуса, таблицы алиасов нет. В промпт
+  уходят только названия, присутствующие в retrieved. Новое правило или переименование source —
+  `test_every_rule_source_exists_in_corpus` проверит точное совпадение.
 - System prompt требует цитировать для правила именно `rule_hit.sources`.
-- Диагностика `rules_with_missing_sources` в audit: правила, хотя бы для одного источника которых в
-  retrieved нет соответствия (warning `rule_source_not_retrieved`). Ответ не блокируется. Это
-  сигнал о пробеле retrieval или корпуса, а не о неверной цитате: например, у ребёнка с лихорадкой
-  там всегда `fever-derived` — детского источника по лихорадке в корпусе нет.
+- Диагностика `rules_with_missing_sources` в audit: правила, ни одного источника которых нет в
+  retrieved (warning `rule_source_not_retrieved`). Ответ не блокируется. Это сигнал о пробеле
+  retrieval или корпуса, а не о неверной цитате: у ребёнка с лихорадкой там остаётся
+  `fever-prolonged-info` — его источник только взрослый.
 - Soft-prompt не даёт гарантии: модель всё ещё может приписать вывод не тому источнику. Post-gen
-  filter с заменой на template — возможная фаза 10f.
+  filter с заменой на template отложен.
 
 ### Защита от LLM-вычисления шкал (v0.8.2)
 
@@ -608,13 +627,12 @@ Invoke-RestMethod -Method Post http://127.0.0.1:8003/search -ContentType 'applic
 - При разделении чанков не перенесены: у парацетамола — гиперчувствительность, алкоголь, низкая
   масса тела, комбинированные препараты; у ибупрофена — сердечная и печёночная недостаточность,
   бронхоспазм на НПВП; у астмы — пиковая скорость выдоха и «немое лёгкое».
-- В `rules_v1.json` поле `sources` части правил называет тему, а не source корпуса (например,
-  парацетамол и ибупрофен — без «(взрослые)»/«(дети)»). С v0.9.3 оно видно в `rule_hits`; см.
-  «Rule→source attribution».
+- Расхождение названий в `rules_v1.json` и корпусе устранено в v0.9.4 (см. «Rule→source
+  attribution»).
 
 ### Ограничения фазы 10e
 
-- Pediatric PEWS / pediatric CRB не реализованы (отдельная фаза 10f, если педиатрия в целевой
+- Pediatric PEWS / pediatric CRB не реализованы (отдельная фаза 10g, если педиатрия в целевой
   аудитории).
 - Атрибуция источников — soft-prompt, не гарантия; post-gen filter отложен.
 - «Около 5 лет», «5-6 лет», «до года» могут извлекаться неточно (зависит от LLM). Тестами
@@ -623,6 +641,18 @@ Invoke-RestMethod -Method Post http://127.0.0.1:8003/search -ContentType 'applic
   включает и взрослые правила («пациент 70 лет» → компонент CRB-65 «65»). Из нескольких возрастов
   в тексте берётся первый.
 - Расхождение FHIR и текста (`age_conflict`) видно в audit и логе, врачу в UI не показывается.
+
+### Ограничения фазы 10f
+
+- Детский источник для `fever-derived` описывает общий симптом, а не оценку тяжести: педиатрические
+  шкалы (Yale Observation Scale, PEWS) не реализованы — фаза 10g.
+- `fever-prolonged-info` («лихорадка > 3 недель») срабатывает и у детей, а источник у него только
+  взрослый: у ребёнка правило всегда в `rules_with_missing_sources`.
+- Добор работает только по источникам сработавших правил. Тема без собственного правила (кашель
+  или парацетамол у ребёнка с лихорадкой) по-прежнему может не попасть в retrieved.
+- Прямой `/search` по «пневмония, кашель, температура 38.5» с порогом 0.40 и 0.55 чанк пневмонии
+  не возвращает (по ранжированию он третий); добор работает только в gateway.
+- Оговорка о возрасте из текста — soft-prompt, не гарантия.
 
 ## Authentication (phase 6b)
 
@@ -771,6 +801,8 @@ Docker Desktop на Windows пробрасывает порты только н�
   в `asthma-adult-001` исправлена доза сальбутамола через небулайзер (2,5–5 мг).
 - v0.9.3 — фаза 10e: возраст из текста как fallback к FHIR (`age_source`, `age_conflict`),
   `RuleHit.sources`, soft-prompt атрибуции и диагностика `rules_with_missing_sources`.
+- v0.9.4 — фаза 10f: `sources` правил совпадают с корпусом (без алиасов), добор источника
+  сработавшего правила, `fever-child-001` (25 чанков), пометка возраста из текста; ruleset 0.9.5.
 
 ## Структура проекта
 

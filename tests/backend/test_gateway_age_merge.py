@@ -9,12 +9,12 @@ from typing import Any
 import pytest
 
 from services.gateway.app.graph import (
-    _matching_sources,
     _merge_age,
     build_generate_messages,
     initial_state,
     route_after_rules,
     rules_with_missing_sources,
+    template_generate,
 )
 
 DATA = Path(__file__).resolve().parents[2] / "data"
@@ -101,30 +101,32 @@ def _attribution_state(sources: list[str], retrieved: list[str]) -> Any:
     return state
 
 
-def test_topic_source_resolves_to_corpus_names() -> None:
+def test_only_exact_retrieved_sources_are_offered_for_citation() -> None:
     state = _attribution_state(
-        [PREFIX + "Пневмония"],
+        [PREFIX + "Внебольничная пневмония", PREFIX + "Пневмония (дети)"],
         [PREFIX + "Антибиотики при ОРВИ", PREFIX + "Внебольничная пневмония"],
     )
     system, user = build_generate_messages(state)
     hit = json.loads(user["content"])["rule_hits"][0]
     assert hit["sources"] == [PREFIX + "Внебольничная пневмония"]
     assert "АТРИБУЦИЯ ПРАВИЛ К ИСТОЧНИКАМ" in system["content"]
+    # Второго источника (другой возраст) в выдаче нет — это не пропуск.
     assert rules_with_missing_sources(state) == []
 
 
-def test_missing_source_is_reported_and_not_offered_for_citation() -> None:
-    # «Антибиотики при ОРВИ» близко по теме, но не является источником правила об ОРВИ.
-    state = _attribution_state([PREFIX + "ОРВИ"], [PREFIX + "Антибиотики при ОРВИ"])
+@pytest.mark.parametrize(
+    "retrieved",
+    [
+        [],
+        [PREFIX + "Антибиотики при ОРВИ"],
+        # Названия сравниваются дословно: таблицы алиасов нет.
+        [PREFIX + "Пневмония"],
+    ],
+)
+def test_rule_without_any_source_is_reported(retrieved: list[str]) -> None:
+    state = _attribution_state([PREFIX + "Внебольничная пневмония"], retrieved)
     _, user = build_generate_messages(state)
     assert json.loads(user["content"])["rule_hits"][0]["sources"] == []
-    assert rules_with_missing_sources(state) == ["r1"]
-
-
-def test_partially_missing_sources_are_reported() -> None:
-    state = _attribution_state(
-        [PREFIX + "Кашель", PREFIX + "Пневмония"], [PREFIX + "Кашель у взрослых"]
-    )
     assert rules_with_missing_sources(state) == ["r1"]
 
 
@@ -132,15 +134,28 @@ def test_hit_without_sources_is_not_reported() -> None:
     assert rules_with_missing_sources(_attribution_state([], [])) == []
 
 
+@pytest.mark.parametrize("source", ["fhir", "text", "none"])
+def test_prompt_carries_age_source(source: str) -> None:
+    state = initial_state("p", "текст")
+    state["age_source"] = source
+    system, user = build_generate_messages(state)
+    assert json.loads(user["content"])["age_source"] == source
+    # Блок только при возрасте из текста: иначе модель копирует оговорку без повода.
+    assert ("ВОЗРАСТ ИЗ ТЕКСТА" in system["content"]) is (source == "text")
+
+
+@pytest.mark.parametrize("source", ["fhir", "text"])
+def test_template_marks_text_age(source: str) -> None:
+    state = initial_state("p", "текст")
+    state["patient_age"], state["age_source"] = 70, source
+    summary, _ = template_generate(state)
+    assert ("Возраст указан по тексту (70)" in summary) is (source == "text")
+
+
 def test_every_rule_source_exists_in_corpus() -> None:
-    """Защита от расхождения rules_v1.json, корпуса и таблицы сопоставления."""
+    """rules_v1.json называет источники дословно так же, как корпус."""
     lines = (DATA / "guidelines" / "synthetic_v1.jsonl").read_text(encoding="utf-8").splitlines()
-    corpus = [json.loads(line)["source"] for line in lines if line.strip()]
+    corpus = {json.loads(line)["source"] for line in lines if line.strip()}
     ruleset = json.loads((DATA / "rules" / "rules_v1.json").read_text(encoding="utf-8"))
-    unresolved = {
-        source
-        for rule in ruleset["rules"]
-        for source in rule["sources"]
-        if not _matching_sources(source, corpus)
-    }
-    assert not unresolved
+    unknown = {s for rule in ruleset["rules"] for s in rule["sources"]} - corpus
+    assert not unknown

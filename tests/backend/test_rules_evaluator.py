@@ -303,7 +303,7 @@ def test_urgency_single_bp_supporting_facts_deduped() -> None:
 
 
 def test_ruleset_version_updated() -> None:
-    assert RULESET.ruleset_version == "0.9.4"
+    assert RULESET.ruleset_version == "0.9.5"
     assert len(RULESET.rules) == 17
 
 

@@ -1080,6 +1080,82 @@ async def test_demographic_only_text_is_insufficient_data(
     assert [d["node"] for n, d in events if n == "step"] == ["extract", "rules", "generate"]
 
 
+_RULE_SOURCE = "Источник adult-pneumonia"
+
+
+def _set_rule_hits(monkeypatch: pytest.MonkeyPatch, *rule_ids: str) -> None:
+    hits = [
+        {"rule_id": rule_id, "severity": "info", "explanation": "Пневмония.",
+         "sources": [_RULE_SOURCE, "Источник child-pneumonia"]}
+        for rule_id in rule_ids
+    ]
+    monkeypatch.setattr(f"{__name__}.RULE_HITS", hits)
+
+
+async def test_backfill_adds_missing_rule_source(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(settings, "generate_mode", "template")
+    _set_rule_hits(monkeypatch, "pneumonia-antibiotics-info", "second-rule-same-source")
+    requests = _mock_search(
+        monkeypatch,
+        [("fever-1", 1.0), ("fever-2", 0.6)],
+        [("other", 0.9), ("adult-pneumonia", 0.3)],
+        birth_date="1980-01-01",
+    )
+    sent = _spy_posts(monkeypatch)
+    await _recommend(client)
+    state = await _snapshot()
+
+    assert [c["chunk_id"] for c in state["retrieved"]] == ["fever-1", "fever-2", "adult-pneumonia"]
+    # Один добор на набор источников; фильтры возраста не ослабляются.
+    main_search, backfill = requests
+    assert (backfill["min_score_ratio"], backfill["top_k"]) == (0.0, 10)
+    for key in ("include_population", "exclude_source_terms"):
+        assert backfill[key] == main_search[key]
+    assert "CRB-65" in backfill["exclude_text_terms"]
+    assert sent["event"]["payload"]["rules_with_missing_sources"] == []
+
+
+@pytest.mark.parametrize(
+    ("rule_id", "scores_excluded"),
+    [("pneumonia-antibiotics-info", True), ("pneumonia-crb65-score-1", False)],
+)
+async def test_backfill_brings_score_chunk_only_with_score_rule(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch, rule_id: str, scores_excluded: bool
+) -> None:
+    monkeypatch.setattr(settings, "generate_mode", "template")
+    _set_rule_hits(monkeypatch, rule_id)
+    requests = _mock_search(monkeypatch, [("a", 0.9), ("b", 0.7)], [], birth_date="1980-01-01")
+    await _recommend(client)
+    assert ("CRB-65" in requests[1]["exclude_text_terms"]) is scores_excluded
+
+
+async def test_no_backfill_when_rule_source_present(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(settings, "generate_mode", "template")
+    _set_rule_hits(monkeypatch, "pneumonia-antibiotics-info")
+    requests = _mock_search(
+        monkeypatch, [("adult-pneumonia", 0.9), ("b", 0.7)], [], birth_date="1980-01-01"
+    )
+    await _recommend(client)
+    assert len(requests) == 1
+
+
+async def test_unavailable_rule_source_stays_missing(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(settings, "generate_mode", "template")
+    _set_rule_hits(monkeypatch, "pneumonia-antibiotics-info")
+    _mock_search(monkeypatch, [("a", 0.9), ("b", 0.7)], [("other", 0.9)], birth_date="1980-01-01")
+    sent = _spy_posts(monkeypatch)
+    await _recommend(client)
+    assert [c["chunk_id"] for c in (await _snapshot())["retrieved"]] == ["a", "b"]
+    payload = sent["event"]["payload"]
+    assert payload["rules_with_missing_sources"] == ["pneumonia-antibiotics-info"]
+
+
 def _live_gateway_url() -> str:
     if os.environ.get("GATEWAY_URL"):
         return os.environ["GATEWAY_URL"].rstrip("/")

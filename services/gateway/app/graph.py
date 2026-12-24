@@ -93,20 +93,15 @@ ATTRIBUTION_PROMPT = (
     "правила о другом состоянии."
 )
 
-# Rule.sources в rules_v1.json называют тему; в корпусе у части тем другие или раздельные по
-# возрасту названия. Сопоставление явное: по подстроке «ОРВИ» совпало бы «Антибиотики при ОРВИ».
-_SOURCE_PREFIX = "Синтетическая сводка CDSS: "
-_RULE_SOURCE_ALIASES: dict[str, tuple[str, ...]] = {
-    _SOURCE_PREFIX + topic: tuple(_SOURCE_PREFIX + name for name in names)
-    for topic, names in {
-        "Пневмония": ("Внебольничная пневмония", "Пневмония (дети)"),
-        "Парацетамол": ("Парацетамол (взрослые)", "Парацетамол (дети)"),
-        "Ибупрофен": ("Ибупрофен (взрослые)", "Ибупрофен (дети)"),
-        "ОРВИ": ("ОРВИ у взрослых",),
-        "Кашель": ("Кашель у взрослых", "Кашель у детей"),
-        "Аспирин": ("Ацетилсалициловая кислота",),
-    }.items()
-}
+# Только при age_source="text": по той же причине, что и UNKNOWN_AGE_PROMPT.
+TEXT_AGE_PROMPT = (
+    "\n\n═══ ВОЗРАСТ ИЗ ТЕКСТА ═══\n"
+    'Если в user-message age_source="text":\n'
+    "- Возраст пациента указан по данным текста и не подтверждён EHR.\n"
+    "- В summary укажи: «Возраст указан по тексту (<patient.age>); требует подтверждения».\n"
+    "- Правила и подбор источников уже выполнены с этим возрастом. Шкалы сам по-прежнему не "
+    "вычисляй — только по rule_hits."
+)
 
 # Демографический факт: участвует в merge возраста, но клиническими данными не является.
 _AGE_ENTITY = "patient_age"
@@ -122,6 +117,8 @@ EXPANDED_SEARCH_WARNING = (
 _RETRIEVED_TEXT_LIMIT = 500
 _RETRIEVAL_TOP_K = 5
 _RETRIEVAL_TIMEOUT = 15.0
+# Добор источника правила: нужен лучший чанк конкретного source, поэтому выдача шире обычной.
+_BACKFILL_TOP_K = 10
 # Фаза 7.x. Score — RRF Qdrant (ранговый), поэтому только relative-порог, без абсолютного.
 _MIN_SCORE_RATIO = 0.40
 _MIN_ABS_SCORE = 0.0
@@ -358,20 +355,23 @@ def _clinical_facts(state: RecommendationState) -> list[dict]:
     return [f for f in state.get("facts") or [] if f.get("canonical_entity") != _AGE_ENTITY]
 
 
-def _matching_sources(rule_source: str, retrieved_sources: list[str]) -> list[str]:
-    """Source из retrieved, отвечающие названию из Rule.sources."""
-    accepted = (rule_source, *_RULE_SOURCE_ALIASES.get(rule_source, ()))
-    return [source for source in retrieved_sources if source in accepted]
+def _lacks_source(hit: dict[str, Any], chunks: list[dict]) -> bool:
+    """У правила есть источники, но ни одного нет в выдаче.
+
+    Достаточно любого: у универсальных правил источники для обоих возрастов, а выдача — для одного.
+    """
+    sources = hit.get("sources") or []
+    return bool(sources) and not set(sources) & set(unique_sources(chunks))
 
 
 def rules_with_missing_sources(state: RecommendationState) -> list[str]:
-    """Диагностика: правила, чей источник retrieval не нашёл. Ответ не блокирует."""
-    retrieved = unique_sources(state.get("retrieved") or [])
+    """Диагностика: правила без единого источника в retrieved. Ответ не блокирует."""
     result: list[str] = []
     for hit in state.get("rule_hits") or []:
-        missing = [s for s in hit.get("sources") or [] if not _matching_sources(s, retrieved)]
-        if missing:
-            log.warning("rule_source_not_retrieved", rule_id=hit.get("rule_id"), missing=missing)
+        if _lacks_source(hit, state.get("retrieved") or []):
+            log.warning(
+                "rule_source_not_retrieved", rule_id=hit.get("rule_id"), missing=hit["sources"]
+            )
             result.append(str(hit.get("rule_id")))
     return result
 
@@ -449,13 +449,15 @@ async def _call_retrieval(
     include_population: list[str],
     exclude_source_terms: list[str],
     exclude_text_terms: list[str],
+    top_k: int = _RETRIEVAL_TOP_K,
+    min_score_ratio: float = _MIN_SCORE_RATIO,
 ) -> RetrievalResult | None:
     """Ответ retrieval; None — сервис недоступен или ответил некорректно."""
     try:
         request = RetrievalRequest(
             query=query,
-            top_k=_RETRIEVAL_TOP_K,
-            min_score_ratio=_MIN_SCORE_RATIO,
+            top_k=top_k,
+            min_score_ratio=min_score_ratio,
             min_abs_score=_MIN_ABS_SCORE,
             include_population=include_population,
             exclude_source_terms=exclude_source_terms,
@@ -483,18 +485,54 @@ def _top_score(chunks: list[dict[str, Any]]) -> float:
     return float(chunks[0]["score"]) if chunks else 0.0
 
 
+async def _backfill_rule_sources(
+    state: RecommendationState, chunks: list[dict], **filters: list[str]
+) -> list[dict]:
+    """Добавляет по чанку источника тем правилам, у которых в выдаче нет ни одного.
+
+    Запрос gateway общий на все темы, и доминирующая (например, лихорадка) опускает остальные ниже
+    relative-порога. Фильтры — те же, что у основной выдачи: возрастные ограничения не ослабляются.
+    """
+    result = list(chunks)
+    tried: set[frozenset[str]] = set()
+    hits = state.get("rule_hits") or []
+    # Шкала не сработала — не добираем чанк с ней: модель процитирует её, и guard отбросит ответ.
+    if not any("crb65" in str(hit.get("rule_id")) for hit in hits):
+        filters = {**filters, "exclude_text_terms": list(_ADULT_SCORE_TEXT_TERMS)}
+    for hit in hits:
+        sources = frozenset(hit.get("sources") or [])
+        if sources in tried or not _lacks_source(hit, result):
+            continue
+        tried.add(sources)
+        found = await _call_retrieval(
+            f"{state.get('input_text') or ''} {hit.get('explanation') or ''}".strip(),
+            top_k=_BACKFILL_TOP_K,
+            min_score_ratio=0.0,
+            **filters,
+        )
+        match = next((c for c in _chunk_dicts(found) if c.get("source") in sources), None)
+        if match is not None:
+            log.info(
+                "retrieval_rule_source_backfilled",
+                rule_id=hit.get("rule_id"),
+                chunk_id=match.get("chunk_id"),
+            )
+            result.append(match)
+    return result
+
+
 async def node_retrieve(state: RecommendationState) -> dict[str, Any]:
     query = build_retrieval_query(state)
     if not query:
         return {}
     age = state.get("patient_age")
     text_terms = age_exclude_text_terms(age)
-    first = await _call_retrieval(
-        query,
-        include_population=age_include_population(age),
-        exclude_source_terms=age_exclude_terms(age),
-        exclude_text_terms=text_terms,
-    )
+    filters = {
+        "include_population": age_include_population(age),
+        "exclude_source_terms": age_exclude_terms(age),
+        "exclude_text_terms": text_terms,
+    }
+    first = await _call_retrieval(query, **filters)
     chunks = _chunk_dicts(first)
     top_score_first = _top_score(chunks)
     expanded = False
@@ -516,12 +554,12 @@ async def node_retrieve(state: RecommendationState) -> dict[str, Any]:
                 fallback=fallback,
             )
             # «взросл» здесь не исключается: иначе источники «… (взрослые)» останутся скрыты.
-            second = await _call_retrieval(
-                query,
-                include_population=fallback,
-                exclude_source_terms=list(_PEDIATRIC_EXCLUDE_TERMS),
-                exclude_text_terms=text_terms,
-            )
+            fallback_filters = {
+                "include_population": fallback,
+                "exclude_source_terms": list(_PEDIATRIC_EXCLUDE_TERMS),
+                "exclude_text_terms": text_terms,
+            }
+            second = await _call_retrieval(query, **fallback_filters)
             chunks2 = _chunk_dicts(second)
             top_score_second = _top_score(chunks2)
             first_ids = {c["chunk_id"] for c in chunks}
@@ -539,6 +577,7 @@ async def node_retrieve(state: RecommendationState) -> dict[str, Any]:
                     combined.sort(key=lambda c: c["score"], reverse=True)
                     chunks = combined[:_RETRIEVAL_TOP_K]
                 expanded = True
+                filters = fallback_filters
                 notes.append("age_unknown_expanded_to_adult")
                 log.info(
                     "retrieval_expanded_result",
@@ -547,8 +586,11 @@ async def node_retrieve(state: RecommendationState) -> dict[str, Any]:
                     top_score_second=round(top_score_second, 3),
                     has_new_chunks=has_new_chunks,
                 )
-        if len(chunks) < _MIN_CHUNKS_UNKNOWN_AGE:
-            notes.append("age_unknown_few_sources")
+
+    if first is not None:
+        chunks = await _backfill_rule_sources(state, chunks, **filters)
+    if age is None and first is not None and len(chunks) < _MIN_CHUNKS_UNKNOWN_AGE:
+        notes.append("age_unknown_few_sources")
 
     return {
         "retrieved": chunks,
@@ -589,6 +631,11 @@ def template_generate(state: RecommendationState) -> tuple[str, bool]:
         lines.append("Источники: нет данных в корпусе.")
     if state.get("expanded_search"):
         lines += ["", EXPANDED_SEARCH_WARNING]
+    if state.get("age_source") == "text":
+        lines += [
+            "",
+            f"Возраст указан по тексту ({state.get('patient_age')}); требует подтверждения.",
+        ]
     lines += ["", "Требует проверки врачом."]
     return "\n".join(lines), True
 
@@ -661,13 +708,7 @@ def build_generate_messages(state: RecommendationState) -> list[dict[str, str]]:
             "severity": hit.get("severity"),
             "explanation": hit.get("explanation"),
             # Только названия, дословно присутствующие в retrieved: их можно цитировать.
-            "sources": list(
-                dict.fromkeys(
-                    match
-                    for source in hit.get("sources") or []
-                    for match in _matching_sources(source, retrieved_sources)
-                )
-            ),
+            "sources": [s for s in retrieved_sources if s in (hit.get("sources") or [])],
         }
         for hit in (state.get("rule_hits") or [])
     ]
@@ -683,6 +724,7 @@ def build_generate_messages(state: RecommendationState) -> list[dict[str, str]]:
         )
     user_payload = {
         "patient": {"age": state.get("patient_age"), "sex": state.get("patient_sex")},
+        "age_source": state.get("age_source", "none"),
         "facts": facts_payload,
         "derived_facts": derived_payload,
         "rule_hits": hits_payload,
@@ -693,6 +735,8 @@ def build_generate_messages(state: RecommendationState) -> list[dict[str, str]]:
     system_prompt = GENERATE_SYSTEM_PROMPT
     if state.get("expanded_search"):
         system_prompt += UNKNOWN_AGE_PROMPT
+    if state.get("age_source") == "text":
+        system_prompt += TEXT_AGE_PROMPT
     system_prompt += ATTRIBUTION_PROMPT
     return [
         {"role": "system", "content": system_prompt},
