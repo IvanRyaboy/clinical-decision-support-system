@@ -327,7 +327,8 @@ async def node_load_patient(state: RecommendationState) -> dict[str, Any]:
 
 
 async def node_extract(state: RecommendationState) -> dict[str, Any]:
-    # SSE-эндпоинт маскирует сам, до открытия стрима. PIIMaskingError здесь не перехватывается.
+    # HTTP-эндпоинты маскируют сами, до запуска графа; fallback — чтобы сырой текст не ушёл в
+    # extraction при вызове графа в обход них.
     masked_text, pii_stats = state.get("masked_text"), state.get("pii_stats")
     if masked_text is None:
         masked_text, pii_stats = mask_for_llm(state["input_text"])

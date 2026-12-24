@@ -32,8 +32,35 @@ IDENTITY_BASE_URL = os.environ.get("CLIENT_IDENTITY_URL", DEFAULT_IDENTITY_URL)
 HEALTH_TIMEOUT_SECONDS = 3.0
 
 
-class UnauthorizedError(Exception):
+class APIError(Exception):
+    """HTTP-ошибка API: статус и detail из JSON-ответа, без URL запроса."""
+
+    def __init__(self, status_code: int, detail: str) -> None:
+        super().__init__(f"{status_code}: {detail}")
+        self.status_code = status_code
+        self.detail = detail
+
+
+class UnauthorizedError(APIError):
     """HTTP 401: токен отсутствует, истёк или недействителен."""
+
+    def __init__(self, detail: str = "Unauthorized") -> None:
+        super().__init__(401, detail)
+
+
+def _error_detail(response: httpx.Response) -> str:
+    """detail из ответа FastAPI. У 422 это список: берём только loc и msg, input не показываем."""
+    try:
+        detail = response.json()["detail"]
+    except (ValueError, KeyError, TypeError):
+        return response.text[:200] or f"HTTP {response.status_code}"
+    if isinstance(detail, list):
+        return "; ".join(
+            f"{'.'.join(str(part) for part in item.get('loc', []))}: {item.get('msg', '')}"
+            for item in detail
+            if isinstance(item, dict)
+        )
+    return str(detail)
 
 
 class CDSSApi:
@@ -67,14 +94,15 @@ class CDSSApi:
             return {"Authorization": f"Bearer {self._token}"}
         return {}
 
-    def _raise_unauthorized(self) -> None:
-        if self._on_unauthorized is not None:
-            self._on_unauthorized()
-        raise UnauthorizedError("Unauthorized")
-
-    def _check_unauthorized(self, response: httpx.Response) -> None:
+    def _check_response(self, response: httpx.Response) -> None:
+        """status >= 400 → APIError. Тело потокового ответа должно быть уже прочитано."""
+        if response.status_code < 400:
+            return
         if response.status_code == 401:
-            self._raise_unauthorized()
+            if self._on_unauthorized is not None:
+                self._on_unauthorized()
+            raise UnauthorizedError(_error_detail(response))
+        raise APIError(response.status_code, _error_detail(response))
 
     def _url_for_port(self, port: int) -> str:
         parsed = urlparse(self.base_url)
@@ -139,7 +167,7 @@ class CDSSApi:
             headers=self._headers(),
         )
         if response.status_code == 401:
-            raise UnauthorizedError("Unauthorized")
+            raise UnauthorizedError()
         response.raise_for_status()
         payload = response.json()
         if not isinstance(payload, dict):
@@ -152,8 +180,7 @@ class CDSSApi:
             json={"patient_id": patient_id, "text": text},
             headers=self._headers(),
         )
-        self._check_unauthorized(response)
-        response.raise_for_status()
+        self._check_response(response)
         payload = response.json()
         if not isinstance(payload, dict):
             raise ValueError(f"Unexpected recommend response: {payload!r}")
@@ -162,39 +189,29 @@ class CDSSApi:
     async def stream_recommend(
         self, patient_id: str, text: str
     ) -> AsyncIterator[dict[str, Any]]:
-        """Читает SSE GET /recommend/stream и отдаёт {event, data}."""
-        params = {"patient_id": patient_id, "text": text}
+        """Читает SSE POST /recommend/stream и отдаёт {event, data}. Текст — только в body."""
         async with aconnect_sse(
             self._client,
-            "GET",
+            "POST",
             f"{self.base_url}/recommend/stream",
-            params=params,
+            json={"patient_id": patient_id, "text": text},
             headers=self._headers(),
         ) as event_source:
-            status = event_source.response.status_code
-            if status == 401:
-                self._raise_unauthorized()
-            if status >= 400:
-                event_source.response.raise_for_status()
-            try:
-                async for sse in event_source.aiter_sse():
-                    data: Any
-                    if sse.data:
-                        try:
-                            data = json.loads(sse.data)
-                        except json.JSONDecodeError:
-                            data = {"raw": sse.data}
-                    else:
-                        data = {}
-                    if not isinstance(data, dict):
-                        data = {"value": data}
-                    yield {"event": sse.event or "message", "data": data}
-            except httpx.HTTPStatusError as exc:
-                if exc.response is not None and exc.response.status_code == 401:
-                    if self._on_unauthorized is not None:
-                        self._on_unauthorized()
-                    return
-                raise
+            if event_source.response.status_code >= 400:
+                await event_source.response.aread()
+                self._check_response(event_source.response)
+            async for sse in event_source.aiter_sse():
+                data: Any
+                if sse.data:
+                    try:
+                        data = json.loads(sse.data)
+                    except json.JSONDecodeError:
+                        data = {"raw": sse.data}
+                else:
+                    data = {}
+                if not isinstance(data, dict):
+                    data = {"value": data}
+                yield {"event": sse.event or "message", "data": data}
 
     async def get_audit_events(self, limit: int = 50) -> list[dict[str, Any]]:
         response = await self._client.get(
@@ -202,8 +219,7 @@ class CDSSApi:
             params={"limit": limit},
             headers=self._headers(),
         )
-        self._check_unauthorized(response)
-        response.raise_for_status()
+        self._check_response(response)
         payload = response.json()
         if not isinstance(payload, list):
             raise ValueError(f"Unexpected audit response: {payload!r}")

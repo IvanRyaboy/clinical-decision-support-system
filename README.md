@@ -74,8 +74,8 @@ docker compose run --rm gateway alembic upgrade head
 **Причина.** Врач пишет в заметке ФИО, телефон, год рождения. Без маскирования всё это уходит в
 облачную LLM (DeepSeek, прокси Azati) — это нарушение врачебной тайны (152-ФЗ / GDPR).
 
-**Где.** Только gateway, перед вызовом extraction: `node_extract`, `/recommend/stream` (до открытия
-стрима) и legacy `GET /recommend`.
+**Где.** Только gateway: `POST /recommend` и `POST /recommend/stream` маскируют текст на входе, до
+запуска графа. `node_extract` маскирует сам, только если граф вызван без `masked_text`.
 Модуль — `services/gateway/app/pii.py`.
 
 | state | содержимое |
@@ -114,6 +114,10 @@ docker compose run --rm gateway alembic upgrade head
   `/recommend/stream` отвечают `503` (обычный HTTP-ответ, не SSE), текст в extraction и LLM не
   отправляется. В логе — warning `pii_masking_failed` (только класс исключения) и error
   `pii_masking_blocked_request`. Audit-событие для заблокированного запроса не пишется.
+- **Клиент** при `503` показывает понятное сообщение; при других ошибках — статус и `detail` из
+  JSON-ответа, без URL запроса.
+- **Логи:** текст заметки передаётся только в body. Access-лог uvicorn отключён, а middleware
+  gateway пишет `path` без query string.
 - `PII_MASKING_ENABLED=true|false` (по умолчанию `true`). `false` — только для отладки на
   синтетике; в stats будет `disabled: true`. После смены значения:
   `docker compose up -d gateway`.
@@ -133,6 +137,30 @@ docker compose run --rm gateway alembic upgrade head
 - Год рождения маскируется вместе с меткой, поэтому возраст по нему не вычисляется. Для пациента
   вне EHR возраст указывайте числом («61 год»).
 - `masked_text` не сохраняется в audit. Если нужно доказывать, что именно ушло в LLM, — фаза 11b.
+
+## API рекомендаций
+
+Текст заметки принимается только в JSON body, чтобы не попадать в URL, а с ним — в логи reverse
+proxy и APM и в сообщения об ошибках.
+
+```
+POST /recommend
+POST /recommend/stream
+Content-Type: application/json
+Authorization: Bearer <jwt>
+
+{"patient_id": "<uuid>", "text": "<заметка>"}
+```
+
+| Ответ | Когда |
+|---|---|
+| `200` | `/recommend` — JSON; `/recommend/stream` — `text/event-stream` (`step`, `token`, `done`, `error`) |
+| `401` | нет токена или он недействителен |
+| `422` | некорректное тело запроса |
+| `502` | только `/recommend`: сбой extraction (в stream такой сбой приходит событием `error`) |
+| `503` | PII-маскирование не сработало; стрим не открывается |
+
+**Breaking change (v0.10.2):** `GET /recommend/stream` и legacy `GET /recommend` удалены (`405`).
 
 ## LLM provider + canonical entities
 
@@ -228,7 +256,7 @@ Gateway собирает рекомендацию узлом `node_generate`. Р
 
 - **`llm`** — свободный текст через `httpx` (`services/gateway/app/llm.py`), без pydantic-ai.
   Non-stream `POST /recommend` вызывает `complete_chat` (`stream=false`).
-  `GET /recommend/stream` вызывает `{LLM_BASE_URL}/chat/completions` с `stream=true`,
+  `POST /recommend/stream` вызывает `{LLM_BASE_URL}/chat/completions` с `stream=true`,
   `stream_options.include_usage=true` и `thinking: {"type": "disabled"}`.
 - **`template`** — детерминированный шаблон (`template_generate`): число фактов, `explanation`
   каждого сработавшего правила с severity, до 5 источников. Он же fallback, если ключ пуст,
@@ -739,8 +767,6 @@ Invoke-RestMethod -Method Post http://127.0.0.1:8003/search -ContentType 'applic
 - `patient_sex` в правилах пока не используется (CRB-65 от пола не зависит).
 - Гипертонический криз (≥ 180 / ≥ 120) от возраста не зависит. Детские нормы АД не учитываются.
 - Multi-BP из фазы 8 не закрыто: компоненты CRB-65 тоже сопоставляются с любым из измерений.
-- Legacy `GET /recommend` не загружает пациента — возрастные правила там не срабатывают.
-
 ### Ограничения фазы 10b
 
 - Только CRB-65; CURB-65 (urea) не учитывается.
@@ -840,7 +866,7 @@ Invoke-RestMethod -Method Post http://127.0.0.1:8003/search -ContentType 'applic
 
 ## Authentication (phase 6b)
 
-`POST /recommend` и `GET /recommend/stream` (а также legacy `GET /recommend`) требуют JWT.
+`POST /recommend` и `POST /recommend/stream` требуют JWT.
 `GET /health` открыт — его используют мониторинг и `scripts/verify.py`.
 
 | Переменная | По умолчанию | Назначение |
@@ -998,6 +1024,8 @@ Docker Desktop на Windows пробрасывает порты только н�
   `pii_stats` в audit.
 - v0.10.1 — фаза 11a fix: fail-closed (503) при ошибке Presidio; фамилии на -ко/-ич/-ых/-их рядом с
   именем, ФИО с отчеством без учёта регистра.
+- v0.10.2 — фаза 11a fix 2: `POST /recommend/stream`, GET-эндпоинты с `text` в query удалены,
+  клиент показывает `detail` из ответа.
 
 ## Структура проекта
 

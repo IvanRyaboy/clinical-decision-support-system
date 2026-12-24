@@ -1,4 +1,4 @@
-"""HTTP-уровень fail-closed: все три пути gateway отвечают 503 и никуда не отправляют текст."""
+"""HTTP-уровень: fail-closed (503, текст никуда не уходит) и отсутствие text в URL."""
 
 from __future__ import annotations
 
@@ -40,27 +40,39 @@ def outgoing(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     monkeypatch.setattr("services.gateway.app.pii._get_engines", broken)
     monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
     monkeypatch.setattr(httpx.AsyncClient, "get", fake_get)
-    monkeypatch.setattr(gateway_app.state, "extraction", None, raising=False)
-    monkeypatch.setattr(gateway_app.state, "rules", None, raising=False)
     monkeypatch.setattr(settings, "generate_mode", "template")
     return sent
 
 
-@pytest.mark.parametrize(
-    ("method", "path"),
-    [("POST", "/recommend"), ("GET", "/recommend"), ("GET", "/recommend/stream")],
-)
-async def test_masking_failure_returns_503(outgoing: list[str], method: str, path: str) -> None:
-    payload = {"patient_id": PATIENT, "text": NOTE}
+@pytest.mark.parametrize("path", ["/recommend", "/recommend/stream"])
+async def test_masking_failure_returns_503(outgoing: list[str], path: str) -> None:
     transport = ASGITransport(app=gateway_app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
-        response = await client.request(
-            method,
-            path,
-            headers=auth_headers(),
-            **({"json": payload} if method == "POST" else {"params": payload}),
+        response = await client.post(
+            path, headers=auth_headers(), json={"patient_id": PATIENT, "text": NOTE}
         )
     assert response.status_code == 503
     assert response.headers["content-type"] == "application/json"  # не SSE
     assert response.json() == {"detail": PII_BLOCKED_DETAIL}
     assert outgoing == []
+
+
+@pytest.mark.parametrize("path", ["/recommend", "/recommend/stream"])
+async def test_get_with_text_in_url_is_gone(path: str) -> None:
+    transport = ASGITransport(app=gateway_app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.get(
+            path, headers=auth_headers(), params={"patient_id": PATIENT, "text": NOTE}
+        )
+    assert response.status_code == 405
+
+
+def test_no_route_takes_text_from_url() -> None:
+    in_url = [
+        (path, method, parameter["name"])
+        for path, operations in gateway_app.openapi()["paths"].items()
+        for method, operation in operations.items()
+        for parameter in operation.get("parameters", [])
+        if parameter["name"] == "text"
+    ]
+    assert in_url == []

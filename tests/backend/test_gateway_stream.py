@@ -198,9 +198,9 @@ def _parse_sse(lines: list[str]) -> list[tuple[str, dict[str, Any]]]:
 async def _read_stream(client: AsyncClient) -> list[tuple[str, dict[str, Any]]]:
     lines: list[str] = []
     async with client.stream(
-        "GET",
+        "POST",
         "/recommend/stream",
-        params={
+        json={
             "patient_id": "00000000-0000-0000-0000-000000000001",
             "text": "кашель 3 дня, температура 38.5",
         },
@@ -483,9 +483,9 @@ async def test_stream_rules_step_waits_for_parallel_nodes(
     lines: list[str] = []
     current_event: str | None = None
     async with client.stream(
-        "GET",
+        "POST",
         "/recommend/stream",
-        params={
+        json={
             "patient_id": "00000000-0000-0000-0000-000000000001",
             "text": "кашель 3 дня, температура 38.5",
         },
@@ -1245,9 +1245,9 @@ async def test_recommend_stream_real_llm(token: str) -> None:
     events: list[tuple[str, dict[str, Any]]] = []
     async with httpx.AsyncClient(timeout=timeout) as client:
         async with client.stream(
-            "GET",
+            "POST",
             f"{_live_gateway_url()}/recommend/stream",
-            params={
+            json={
                 "patient_id": "00000000-0000-0000-0000-000000000001",
                 "text": "кашель 3 дня, температура 38.5",
             },

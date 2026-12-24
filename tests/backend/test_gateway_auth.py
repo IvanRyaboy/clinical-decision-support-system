@@ -159,6 +159,16 @@ async def test_recommend_without_token_is_401(mock_upstreams: None) -> None:
     assert response.status_code == 401
 
 
+async def test_recommend_stream_without_token_is_401(mock_upstreams: None) -> None:
+    transport = ASGITransport(app=gateway_app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.post(
+            "/recommend/stream",
+            json={"patient_id": PATIENT_ID, "text": "кашель"},
+        )
+    assert response.status_code == 401
+
+
 async def test_recommend_with_bearer_is_200(mock_upstreams: None) -> None:
     transport = ASGITransport(app=gateway_app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:

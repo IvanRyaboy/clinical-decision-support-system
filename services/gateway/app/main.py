@@ -1,19 +1,18 @@
 import json
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
 from datetime import datetime, timezone
-from typing import Any, TypeVar
+from typing import Any
 from uuid import UUID, uuid4
 
 import httpx
 import structlog
-from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
 from sse_starlette.sse import EventSourceResponse
 
 from services.gateway.app.auth_dep import get_current_user
 from services.gateway.app.graph import (
+    RecommendationState,
     graph,
     initial_state,
     route_after_rules,
@@ -21,26 +20,19 @@ from services.gateway.app.graph import (
     unique_sources,
 )
 from services.gateway.app.pii import PIIMaskingError, mask_for_llm
-from shared.clients import make_client
 from shared.logging import RequestLoggingMiddleware, configure_logging
 from shared.schemas import (
     AuditEventIn,
     ClinicalFact,
     CurrentUser,
-    ExtractionRequest,
-    ExtractionResult,
     HealthStatus,
     Recommendation,
     RecommendationRequest,
-    RuleEvaluationRequest,
-    RuleEvaluationResult,
     RuleHit,
 )
 from shared.settings import settings
 
 SERVICE = "gateway"
-
-T = TypeVar("T", bound=BaseModel)
 
 _NEXT_STEP_AFTER = {
     "node_retrieve": "generate",
@@ -48,19 +40,8 @@ _NEXT_STEP_AFTER = {
 _PARALLEL_BEFORE_RULES = frozenset({"node_load_patient", "node_extract"})
 
 
-@asynccontextmanager
-async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-    app.state.extraction = make_client(settings.extraction_url)
-    app.state.rules = make_client(settings.rules_url)
-    try:
-        yield
-    finally:
-        await app.state.extraction.aclose()
-        await app.state.rules.aclose()
-
-
 configure_logging(SERVICE)
-app = FastAPI(title="cdss-gateway", lifespan=lifespan)
+app = FastAPI(title="cdss-gateway")
 app.add_middleware(RequestLoggingMiddleware, service=SERVICE)
 log = structlog.get_logger()
 
@@ -76,20 +57,17 @@ async def pii_masking_blocked(request: Request, exc: PIIMaskingError) -> JSONRes
     return JSONResponse(status_code=503, content={"detail": PII_BLOCKED_DETAIL})
 
 
-async def _call(
-    client: httpx.AsyncClient, path: str, request: BaseModel, result_model: type[T]
-) -> T:
-    """POST в соседний сервис (retry — в транспорте клиента); любые сбои -> 502."""
-    try:
-        response = await client.post(path, json=request.model_dump(mode="json"))
-        response.raise_for_status()
-        return result_model.model_validate(response.json())
-    except (httpx.HTTPError, ValueError) as exc:
-        raise HTTPException(502, f"Upstream call {path} failed: {exc!r}") from exc
-
-
 def _thread_config(patient_id: str | UUID, *, emit_tokens: bool = False) -> dict[str, Any]:
     return {"configurable": {"thread_id": str(patient_id), "emit_tokens": emit_tokens}}
+
+
+def _masked_state(
+    body: RecommendationRequest, user: CurrentUser
+) -> RecommendationState:
+    """Начальный state с уже замаскированным текстом; PIIMaskingError — до запуска графа."""
+    state = initial_state(body.patient_id, body.text, actor_id=user.user_id, actor_email=user.email)
+    state["masked_text"], state["pii_stats"] = mask_for_llm(body.text)
+    return state
 
 
 def recommendation_from_state(
@@ -182,50 +160,13 @@ async def health() -> HealthStatus:
     return HealthStatus(service=SERVICE, status="ok", checks={})
 
 
-@app.get("/recommend", response_model=Recommendation)
-async def recommend_legacy(
-    patient_id: UUID = Query(...),
-    text: str = Query(...),
-    user: CurrentUser = Depends(get_current_user),
-) -> Recommendation:
-    """Старая ручная оркестрация extraction → rules, оставлена для сравнения."""
-    log.info("recommend_legacy", user_id=user.user_id)
-    masked_text, _ = mask_for_llm(text)
-    extract_result = await _call(
-        app.state.extraction,
-        "/extract",
-        ExtractionRequest(patient_id=patient_id, text=masked_text),
-        ExtractionResult,
-    )
-    rule_result = await _call(
-        app.state.rules,
-        "/evaluate",
-        RuleEvaluationRequest(patient_id=patient_id, facts=extract_result.facts),
-        RuleEvaluationResult,
-    )
-    return Recommendation(
-        summary="Stub recommendation",
-        facts=extract_result.facts,
-        rule_hits=rule_result.hits,
-        sources=[],
-        requires_review=True,
-        generated_at=datetime.now(timezone.utc),
-        ruleset_version=rule_result.ruleset_version,
-    )
-
-
 @app.post("/recommend", response_model=Recommendation)
 async def recommend(
     body: RecommendationRequest,
     user: CurrentUser = Depends(get_current_user),
 ) -> Recommendation:
     log.info("recommend", user_id=user.user_id)
-    state_in = initial_state(
-        body.patient_id,
-        body.text,
-        actor_id=user.user_id,
-        actor_email=user.email,
-    )
+    state_in = _masked_state(body, user)
     config = _thread_config(body.patient_id)
     try:
         final_state = await graph.ainvoke(state_in, config=config)
@@ -238,28 +179,21 @@ async def recommend(
     return recommendation
 
 
-@app.get("/recommend/stream")
+@app.post("/recommend/stream")
 async def recommend_stream(
-    patient_id: UUID = Query(...),
-    text: str = Query(...),
+    body: RecommendationRequest,
     user: CurrentUser = Depends(get_current_user),
 ) -> EventSourceResponse:
+    """SSE. Только POST: текст заметки не должен попадать в URL."""
     log.info("recommend_stream", user_id=user.user_id)
+    patient_id = body.patient_id
     actor_id = user.user_id
     actor_email = user.email
     # До EventSourceResponse: после начала стрима статус 503 вернуть уже нельзя.
-    masked_text, pii_stats = mask_for_llm(text)
+    state_in = _masked_state(body, user)
 
     async def event_stream() -> AsyncIterator[dict[str, str]]:
         request_id = uuid4()
-        state_in = initial_state(
-            patient_id,
-            text,
-            actor_id=actor_id,
-            actor_email=actor_email,
-        )
-        state_in["masked_text"] = masked_text
-        state_in["pii_stats"] = pii_stats
         config = _thread_config(patient_id, emit_tokens=True)
         merged: dict[str, Any] = dict(state_in)
         generate_step_sent = False

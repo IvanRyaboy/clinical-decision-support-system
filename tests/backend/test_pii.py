@@ -292,26 +292,19 @@ async def test_audit_gets_counters_only(sent_posts: list[tuple[str, str]]) -> No
     for url, body in sent_posts:
         assert not any(fragment in body for fragment in PII_FRAGMENTS), url
 
-
-async def test_legacy_recommend_also_masks(monkeypatch: pytest.MonkeyPatch) -> None:
-    """GET /recommend зовёт extraction в обход графа."""
-    sent: list[str] = []
-
-    async def fake_call(client: Any, path: str, request: Any, result_model: Any):
-        if path == "/extract":
-            sent.append(request.text)
-            return result_model(facts=[], model="stub-extraction")
-        return result_model(hits=[], ruleset_version="0.9.8")
-
-    monkeypatch.setattr("services.gateway.app.main._call", fake_call)
-    monkeypatch.setattr(gateway_app.state, "extraction", None, raising=False)
-    monkeypatch.setattr(gateway_app.state, "rules", None, raising=False)
+async def test_stream_sends_only_masked_text_to_neighbours(
+    sent_posts: list[tuple[str, str]],
+) -> None:
     transport = ASGITransport(app=gateway_app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
-        response = await client.get(
-            "/recommend",
-            params={"patient_id": "00000000-0000-0000-0000-000000000001", "text": NOTE},
+        response = await client.post(
+            "/recommend/stream",
+            json={"patient_id": "00000000-0000-0000-0000-000000000001", "text": NOTE},
             headers=auth_headers(),
         )
     assert response.status_code == 200
-    assert sent == ["<PERSON>, <DOB>, тел. <PHONE>, кашель 3 дня, температура 38.5"]
+    assert "event: done" in response.text
+    extract = next(body for url, body in sent_posts if url.endswith("/extract"))
+    assert json.loads(extract)["text"] == (
+        "<PERSON>, <DOB>, тел. <PHONE>, кашель 3 дня, температура 38.5"
+    )

@@ -108,25 +108,27 @@ def check_health() -> None:
     ok(f"{len(SERVICES)} сервисов: status=ok")
 
 
+def check_no_text_in_url() -> None:
+    """GET с text в query удалены: текст заметки принимается только в body."""
+    with httpx.Client(timeout=15.0) as client:
+        for path in ("/recommend", "/recommend/stream"):
+            r = client.get(f"{GATEWAY}{path}", params={"patient_id": PATIENT_ID, "text": TEXT})
+            assert r.status_code == 405, f"GET {path} -> {r.status_code}, ожидался 405"
+    ok("GET /recommend and /recommend/stream removed (405)")
+
+
 def check_auth_required() -> None:
     print("=== 2. Auth required ===")
     if not auth_required():
         skipped("AUTH_REQUIRED=false, проверка 401 пропущена")
         return
-    params = {"patient_id": PATIENT_ID, "text": TEXT}
+    body = {"patient_id": PATIENT_ID, "text": TEXT}
     with httpx.Client(timeout=15.0) as client:
-        r = client.get(f"{GATEWAY}/recommend", params=params)
-        assert r.status_code == 401, (
-            f"GET /recommend без токена -> {r.status_code}, ожидался 401 (auth is not enforced)"
-        )
-        r = client.post(f"{GATEWAY}/recommend", json={"patient_id": PATIENT_ID, "text": TEXT})
-        assert r.status_code == 401, (
-            f"POST /recommend без токена -> {r.status_code}, ожидался 401 (auth is not enforced)"
-        )
-        r = client.get(f"{GATEWAY}/recommend/stream", params=params)
-        assert r.status_code == 401, (
-            f"GET /recommend/stream без токена -> {r.status_code}, ожидался 401"
-        )
+        for path in ("/recommend", "/recommend/stream"):
+            r = client.post(f"{GATEWAY}{path}", json=body)
+            assert r.status_code == 401, (
+                f"POST {path} без токена -> {r.status_code}, ожидался 401 (auth is not enforced)"
+            )
     ok("auth enforced on /recommend and /stream")
 
 
@@ -190,9 +192,9 @@ def check_stream(token: str | None) -> None:
     events: list[str] = []
     with httpx.Client(timeout=60.0) as client:
         with client.stream(
-            "GET",
+            "POST",
             f"{GATEWAY}/recommend/stream",
-            params={"patient_id": PATIENT_ID, "text": TEXT},
+            json={"patient_id": PATIENT_ID, "text": TEXT},
             headers=_auth_headers(token),
         ) as r:
             assert r.status_code == 200, f"stream -> {r.status_code}"
@@ -339,9 +341,9 @@ def check_streaming(token: str | None) -> None:
     lines: list[str] = []
     with httpx.Client(timeout=60.0) as client:
         with client.stream(
-            "GET",
+            "POST",
             f"{GATEWAY}/recommend/stream",
-            params={"patient_id": PATIENT_ID, "text": "кашель"},
+            json={"patient_id": PATIENT_ID, "text": "кашель"},
             headers=_auth_headers(token),
         ) as r:
             assert r.status_code == 200, f"stream -> {r.status_code}"
@@ -776,9 +778,9 @@ def check_patient_context(token: str | None) -> None:
         assert (payload.get("age_source"), payload.get("age_conflict")) == ("fhir", False), payload
         assert payload.get("rules_with_missing_sources") == [], payload
         with client.stream(
-            "GET",
+            "POST",
             f"{GATEWAY}/recommend/stream",
-            params={"patient_id": PATIENT_ID, "text": "диагноз пневмония, ЧДД 32"},
+            json={"patient_id": PATIENT_ID, "text": "диагноз пневмония, ЧДД 32"},
             headers=_auth_headers(token),
         ) as r:
             assert r.status_code == 200, f"stream -> {r.status_code}"
@@ -1043,6 +1045,7 @@ def main() -> int:
         sys.stdout.reconfigure(encoding="utf-8")
     try:
         check_health()
+        check_no_text_in_url()
         check_auth_required()
         token = check_login_flow()
         check_gateway(token)

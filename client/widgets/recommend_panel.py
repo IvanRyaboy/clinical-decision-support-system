@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from typing import Any
 
 from PySide6.QtWidgets import (
@@ -17,10 +18,33 @@ from PySide6.QtWidgets import (
 )
 from qasync import asyncSlot
 
-from client.api import CDSSApi
+from client.api import APIError, CDSSApi, UnauthorizedError
 
 _DEFAULT_PATIENT_ID = "00000000-0000-0000-0000-000000000001"
 _REVIEW_NOTICE = "Требуется проверка врачом."
+_PII_BLOCKED_MESSAGE = (
+    "Не удалось обработать запрос: система защиты персональных данных недоступна. "
+    "Повторите попытку позже или обратитесь к администратору."
+)
+_URL = re.compile(r"https?://[^\s'\"]+")
+
+
+def _hide_urls(message: str) -> str:
+    """URL в сообщениях об ошибках врачу не нужны и могут нести данные запроса."""
+    return _URL.sub("<url>", message)
+
+
+def _format_error(exc: Exception) -> str:
+    if isinstance(exc, UnauthorizedError):
+        return "Сессия истекла. Войдите снова."
+    if isinstance(exc, APIError):
+        if exc.status_code == 503:
+            return _PII_BLOCKED_MESSAGE
+        detail = _hide_urls(exc.detail)[:200]
+        if exc.status_code == 502:
+            return f"Ошибка сервиса LLM: {detail}"
+        return f"Ошибка {exc.status_code}: {detail}"
+    return f"Ошибка запроса: {_hide_urls(str(exc))}"
 
 
 def _format_recommendation(payload: dict[str, Any]) -> str:
@@ -64,7 +88,7 @@ def _format_stream_event(event: str, data: dict[str, Any]) -> str:
     if event == "done":
         return "→ done"
     if event == "error":
-        return f"→ error: {data.get('message', data)}"
+        return f"→ error: {_hide_urls(str(data.get('message', data)))}"
     return f"→ {event}: {data}"
 
 
@@ -149,7 +173,7 @@ class RecommendPanel(QWidget):
             self.summary_edit.setPlainText(_format_recommendation(payload))
             self._show_sources(payload.get("sources") or [])
         except Exception as exc:
-            self.summary_edit.setPlainText(f"Ошибка запроса: {exc}")
+            self.summary_edit.setPlainText(_format_error(exc))
         finally:
             self._set_busy(False)
 
@@ -190,6 +214,8 @@ class RecommendPanel(QWidget):
                     self.summary_edit.setPlainText(text)
                     self._show_sources(data.get("sources") or [])
         except Exception as exc:
-            self.stream_log.append(f"→ error: {exc}")
+            message = _format_error(exc)
+            self.summary_edit.setPlainText(message)
+            self.stream_log.append(f"→ error: {message}")
         finally:
             self._set_busy(False)
