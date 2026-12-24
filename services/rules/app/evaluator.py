@@ -9,6 +9,9 @@ from .dsl import Rule, RuleCondition, Ruleset
 # Extraction канонизирует препараты и диагнозы в свои имена (paracetamol, pneumonia),
 # а DSL-условия пишут fact="medication"|"diagnosis" и value=<canonical>.
 _ROLE_FACTS = frozenset({"medication", "diagnosis"})
+# Контекст пациента берётся только из параметров запроса. Одноимённые факты из текста
+# отбрасываются: иначе «пациент 70 лет» перебил бы возраст из FHIR в условиях правил.
+_CONTEXT_ENTITIES = frozenset({"patient_age", "patient_sex"})
 
 
 def _fact_entity(fact: ClinicalFact) -> str:
@@ -200,6 +203,7 @@ def _hit(rule: Rule, matched: list[ClinicalFact]) -> RuleHit:
         explanation=_render_explanation(rule.explanation, matched),
         supporting_facts=matched,
         trace=_trace(matched),
+        sources=list(rule.sources),
     )
 
 
@@ -229,7 +233,7 @@ def evaluate(
     patient_age / patient_sex добавляются в working как pseudo-facts до derived-правил;
     в derived_facts они не попадают, но видны в supporting_facts сработавших правил.
     """
-    working = list(initial_facts)
+    working = [fact for fact in initial_facts if _fact_entity(fact) not in _CONTEXT_ENTITIES]
     if patient_age is not None:
         working.append(_context_fact("patient_age", float(patient_age), "years"))
     if patient_sex is not None:

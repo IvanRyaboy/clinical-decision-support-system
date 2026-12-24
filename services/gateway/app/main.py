@@ -12,7 +12,13 @@ from pydantic import BaseModel
 from sse_starlette.sse import EventSourceResponse
 
 from services.gateway.app.auth_dep import get_current_user
-from services.gateway.app.graph import graph, initial_state, unique_sources
+from services.gateway.app.graph import (
+    graph,
+    initial_state,
+    route_after_rules,
+    rules_with_missing_sources,
+    unique_sources,
+)
 from shared.clients import make_client
 from shared.logging import RequestLoggingMiddleware, configure_logging
 from shared.schemas import (
@@ -108,6 +114,9 @@ async def emit_audit(patient_id: str, state: dict[str, Any]) -> None:
             "email": actor_email,
             "patient_age": state.get("patient_age"),
             "patient_sex": state.get("patient_sex"),
+            "age_source": state.get("age_source"),
+            "age_conflict": bool(state.get("age_conflict", False)),
+            "rules_with_missing_sources": rules_with_missing_sources(state),
             "events": list(state.get("events") or []),
             "facts_count": len(state.get("facts") or []),
             "hits_count": len(state.get("rule_hits") or []),
@@ -274,7 +283,7 @@ async def recommend_stream(
                     next_step = _NEXT_STEP_AFTER.get(node_name)
                     if node_name == "node_evaluate_rules":
                         # conditional_retrieve не стримим: сразу следующий рабочий шаг.
-                        if merged.get("rule_hits") or len(merged.get("facts") or []) > 0:
+                        if route_after_rules(merged) == "node_retrieve":
                             next_step = "retrieve"
                         else:
                             next_step = "generate"

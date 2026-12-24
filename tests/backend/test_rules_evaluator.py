@@ -573,6 +573,21 @@ def test_patient_age_not_in_derived_facts() -> None:
     assert [fact.canonical_entity for fact in derived] == ["fever_present"]
 
 
+@pytest.mark.parametrize(("age", "old"), [(45, False), (10, False), (None, False), (75, True)])
+def test_text_age_fact_does_not_override_context(age: int | None, old: bool) -> None:
+    """Факт «пациент 70 лет» из текста не участвует в правилах: возраст — только из запроса."""
+    facts = [_fact("pneumonia"), _fact("patient_age", value=70)]
+    hits, _ = evaluate(RULESET, facts, patient_age=age)
+    assert ("crb65-age-65" in _ids(hits)) is old
+
+
+def test_hit_carries_rule_sources() -> None:
+    hits, _ = evaluate(RULESET, [_fact("body_temperature", value=38.5), _fact("cough")])
+    expected = {rule.id: rule.sources for rule in RULESET.rules}
+    assert hits
+    assert all(hit.sources == expected[hit.rule_id] and hit.sources for hit in hits)
+
+
 def test_priority_order() -> None:
     hits, _ = evaluate(
         RULESET,

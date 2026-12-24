@@ -53,6 +53,8 @@ class RuleHit(BaseModel):
     rule_version: str = "1.0.0"
     # Например {"matched_facts": [{"entity": "body_temperature", "value": 38.5, ...}]}
     trace: dict | None = None
+    # Rule.sources из ruleset как есть: названия тем, не обязательно дословные source корпуса.
+    sources: list[str] = []
 
 
 class RuleEvaluationRequest(BaseModel):

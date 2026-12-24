@@ -70,6 +70,26 @@ def test_confusion_aliases() -> None:
         assert canonicalize(raw) == "confusion", raw
 
 
+def test_patient_age_aliases() -> None:
+    for raw in (
+        "возраст",
+        "возраст пациента",
+        "пациент",
+        "лет",
+        "год",
+        "года",
+        "мальчик",
+        "девочка",
+        "ребёнок",
+        "ребенок",
+        "мужчина",
+        "женщина",
+        "age",
+        "patient_age",
+    ):
+        assert canonicalize(raw) == "patient_age", raw
+
+
 def test_fever_and_temperature_stay_distinct() -> None:
     assert canonicalize("лихорадка") != canonicalize("температура")
 

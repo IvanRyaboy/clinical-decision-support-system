@@ -1,7 +1,8 @@
-"""LangGraph-оркестрация: load_patient ∥ extract → rules → retrieve? → generate."""
+"""LangGraph-оркестрация: load_patient ∥ extract → merge → rules → retrieve? → generate."""
 
 import asyncio
 import json
+import math
 import re
 from datetime import date
 from typing import Annotated, Any, TypedDict
@@ -77,6 +78,41 @@ UNKNOWN_AGE_PROMPT = (
     "выше)."
 )
 
+# Названия конкретных источников здесь не перечисляются: модель склонна их копировать.
+ATTRIBUTION_PROMPT = (
+    "\n\n═══ АТРИБУЦИЯ ПРАВИЛ К ИСТОЧНИКАМ ═══\n"
+    "1. У каждого rule_hit есть поле sources — названия из retrieved, на которых основано это "
+    "правило.\n"
+    "2. Если rule_hit.sources не пуст — для вывода этого правила цитируй именно эти источники "
+    "([source] после explanation).\n"
+    "3. НЕ приписывай вывод правила источнику, которого нет в его rule_hit.sources, даже если "
+    "этот источник близок по теме.\n"
+    "4. Если rule_hit.sources пуст — не цитируй источник для этого правила, просто изложи "
+    "explanation.\n"
+    "5. Источник с общим или смежным контекстом из retrieved не используй для обоснования "
+    "правила о другом состоянии."
+)
+
+# Rule.sources в rules_v1.json называют тему; в корпусе у части тем другие или раздельные по
+# возрасту названия. Сопоставление явное: по подстроке «ОРВИ» совпало бы «Антибиотики при ОРВИ».
+_SOURCE_PREFIX = "Синтетическая сводка CDSS: "
+_RULE_SOURCE_ALIASES: dict[str, tuple[str, ...]] = {
+    _SOURCE_PREFIX + topic: tuple(_SOURCE_PREFIX + name for name in names)
+    for topic, names in {
+        "Пневмония": ("Внебольничная пневмония", "Пневмония (дети)"),
+        "Парацетамол": ("Парацетамол (взрослые)", "Парацетамол (дети)"),
+        "Ибупрофен": ("Ибупрофен (взрослые)", "Ибупрофен (дети)"),
+        "ОРВИ": ("ОРВИ у взрослых",),
+        "Кашель": ("Кашель у взрослых", "Кашель у детей"),
+        "Аспирин": ("Ацетилсалициловая кислота",),
+    }.items()
+}
+
+# Демографический факт: участвует в merge возраста, но клиническими данными не является.
+_AGE_ENTITY = "patient_age"
+_AGE_VALUE = re.compile(r"\s*(\d+(?:[.,]\d+)?)\s*([a-zа-яё]*)", re.IGNORECASE)
+_MAX_AGE = 130
+
 # Добавляется кодом, если LLM не привела фразу дословно: предупреждение не зависит от модели.
 EXPANDED_SEARCH_WARNING = (
     "Возраст пациента неизвестен; часть источников ориентирована на взрослых. "
@@ -141,8 +177,11 @@ class RecommendationState(TypedDict):
     usage: dict | None
     actor_id: str
     actor_email: str
+    # После node_merge_patient_context — итоговый возраст (FHIR, иначе из текста).
     patient_age: int | None
     patient_sex: str | None
+    age_conflict: bool
+    age_source: str  # "fhir" | "text" | "none"
     guard_triggered: bool
     # Возраст неизвестен и в retrieved попали взрослые чанки.
     expanded_search: bool
@@ -173,6 +212,8 @@ def initial_state(
         "patient_age": None,
         "patient_sex": None,
         # Сбрасывается на каждый запрос: checkpointer хранит state по patient_id.
+        "age_conflict": False,
+        "age_source": "none",
         "guard_triggered": False,
         "expanded_search": False,
         "population_notes": [],
@@ -253,6 +294,88 @@ async def node_extract(state: RecommendationState) -> dict[str, Any]:
     }
 
 
+def _parse_text_age(fact: dict[str, Any]) -> int | None:
+    """Полных лет из факта patient_age; None — значения нет или ему нельзя доверять."""
+    if fact.get("assertion_status") in ("absent", "conditional"):
+        return None
+    value = fact.get("value")
+    unit = str(fact.get("unit") or "")
+    if isinstance(value, str):
+        match = _AGE_VALUE.match(value)
+        if match is None:
+            return None
+        number = float(match.group(1).replace(",", "."))
+        unit = unit or match.group(2)
+    elif isinstance(value, (int, float)) and not isinstance(value, bool):
+        number = float(value)
+    else:
+        return None
+    unit = unit.strip().lower()
+    # Модель может не перевести в годы: «18 месяцев» не должны стать 18 годами.
+    if unit.startswith(("month", "мес")):
+        number /= 12
+    elif unit.startswith(("week", "day", "нед", "дн", "ден", "сут")):
+        number = 0.0
+    if not math.isfinite(number) or not 0 <= number <= _MAX_AGE:
+        return None
+    # Вниз, а не round(): 17,5 года — ещё ребёнок.
+    return int(number)
+
+
+def _merge_age(state: RecommendationState) -> dict[str, Any]:
+    """Итоговый возраст: FHIR — источник истины, текст — fallback."""
+    fhir_age = state.get("patient_age")
+    text_age = None
+    for fact in state.get("facts") or []:
+        if fact.get("canonical_entity") == _AGE_ENTITY:
+            text_age = _parse_text_age(fact)
+            if text_age is not None:
+                break
+
+    if fhir_age is not None:
+        conflict = text_age is not None and text_age != fhir_age
+        if conflict:
+            log.warning(
+                "age_conflict",
+                fhir_age=fhir_age,
+                text_age=text_age,
+                patient_id=state.get("patient_id"),
+                resolution="fhir_wins",
+            )
+        return {"patient_age": fhir_age, "age_conflict": conflict, "age_source": "fhir"}
+    if text_age is not None:
+        return {"patient_age": text_age, "age_conflict": False, "age_source": "text"}
+    return {"patient_age": None, "age_conflict": False, "age_source": "none"}
+
+
+async def node_merge_patient_context(state: RecommendationState) -> dict[str, Any]:
+    # Внутренний шаг: в events и SSE step не попадает.
+    return _merge_age(state)
+
+
+def _clinical_facts(state: RecommendationState) -> list[dict]:
+    """Факты без демографии: «пациент 45 лет» сам по себе — не клинические данные."""
+    return [f for f in state.get("facts") or [] if f.get("canonical_entity") != _AGE_ENTITY]
+
+
+def _matching_sources(rule_source: str, retrieved_sources: list[str]) -> list[str]:
+    """Source из retrieved, отвечающие названию из Rule.sources."""
+    accepted = (rule_source, *_RULE_SOURCE_ALIASES.get(rule_source, ()))
+    return [source for source in retrieved_sources if source in accepted]
+
+
+def rules_with_missing_sources(state: RecommendationState) -> list[str]:
+    """Диагностика: правила, чей источник retrieval не нашёл. Ответ не блокирует."""
+    retrieved = unique_sources(state.get("retrieved") or [])
+    result: list[str] = []
+    for hit in state.get("rule_hits") or []:
+        missing = [s for s in hit.get("sources") or [] if not _matching_sources(s, retrieved)]
+        if missing:
+            log.warning("rule_source_not_retrieved", rule_id=hit.get("rule_id"), missing=missing)
+            result.append(str(hit.get("rule_id")))
+    return result
+
+
 async def node_evaluate_rules(state: RecommendationState) -> dict[str, Any]:
     facts = [ClinicalFact.model_validate(item) for item in state.get("facts", [])]
     request = RuleEvaluationRequest(
@@ -287,7 +410,7 @@ async def node_evaluate_rules(state: RecommendationState) -> dict[str, Any]:
 
 def build_retrieval_query(state: RecommendationState) -> str:
     """Текст пациента + сущности фактов + объяснения правил. Отрицаемые факты не усиливаем."""
-    facts = [f for f in state.get("facts") or [] if f.get("assertion_status") != "absent"]
+    facts = [f for f in _clinical_facts(state) if f.get("assertion_status") != "absent"]
     parts = [state.get("input_text") or ""]
     parts += [str(fact.get("entity") or "") for fact in facts[:5]]
     parts += [str(hit.get("explanation") or "") for hit in (state.get("rule_hits") or [])[:2]]
@@ -445,7 +568,7 @@ def template_generate(state: RecommendationState) -> tuple[str, bool]:
 
     Всегда требует проверки врачом.
     """
-    facts = state.get("facts") or []
+    facts = _clinical_facts(state)
     hits = state.get("rule_hits") or []
     sources = unique_sources(state.get("retrieved") or [])
 
@@ -508,6 +631,8 @@ def _missing_age_warning(state: RecommendationState, summary: str) -> str:
 
 
 def build_generate_messages(state: RecommendationState) -> list[dict[str, str]]:
+    retrieved_sources = unique_sources(state.get("retrieved") or [])
+    # Возраст модель получает только из patient.age: при конфликте факт из текста ему противоречит.
     facts_payload = [
         {
             "canonical_entity": fact.get("canonical_entity"),
@@ -517,7 +642,7 @@ def build_generate_messages(state: RecommendationState) -> list[dict[str, str]]:
             "assertion_status": fact.get("assertion_status"),
             "confidence": fact.get("confidence"),
         }
-        for fact in (state.get("facts") or [])
+        for fact in _clinical_facts(state)
     ]
     derived_payload = [
         {
@@ -535,6 +660,14 @@ def build_generate_messages(state: RecommendationState) -> list[dict[str, str]]:
             "rule_id": hit.get("rule_id"),
             "severity": hit.get("severity"),
             "explanation": hit.get("explanation"),
+            # Только названия, дословно присутствующие в retrieved: их можно цитировать.
+            "sources": list(
+                dict.fromkeys(
+                    match
+                    for source in hit.get("sources") or []
+                    for match in _matching_sources(source, retrieved_sources)
+                )
+            ),
         }
         for hit in (state.get("rule_hits") or [])
     ]
@@ -560,6 +693,7 @@ def build_generate_messages(state: RecommendationState) -> list[dict[str, str]]:
     system_prompt = GENERATE_SYSTEM_PROMPT
     if state.get("expanded_search"):
         system_prompt += UNKNOWN_AGE_PROMPT
+    system_prompt += ATTRIBUTION_PROMPT
     return [
         {"role": "system", "content": system_prompt},
         {
@@ -635,7 +769,7 @@ def _generate_result(
 async def node_generate(
     state: RecommendationState, config: RunnableConfig | None = None
 ) -> dict[str, Any]:
-    facts = state.get("facts") or []
+    facts = _clinical_facts(state)
     hits = state.get("rule_hits") or []
     emit_tokens = _should_emit_tokens(config)
     writer = _stream_writer() if emit_tokens else None
@@ -709,7 +843,7 @@ async def node_conditional_retrieve(state: RecommendationState) -> dict[str, Any
 
 
 def route_after_rules(state: RecommendationState) -> str:
-    if state.get("rule_hits") or len(state.get("facts") or []) > 0:
+    if state.get("rule_hits") or _clinical_facts(state):
         return "node_retrieve"
     return "node_generate"
 
@@ -718,6 +852,7 @@ def build_graph():
     builder = StateGraph(RecommendationState)
     builder.add_node("node_load_patient", node_load_patient)
     builder.add_node("node_extract", node_extract)
+    builder.add_node("node_merge_patient_context", node_merge_patient_context)
     builder.add_node("node_evaluate_rules", node_evaluate_rules)
     builder.add_node("node_conditional_retrieve", node_conditional_retrieve)
     builder.add_node("node_retrieve", node_retrieve)
@@ -725,8 +860,9 @@ def build_graph():
 
     builder.add_edge(START, "node_load_patient")
     builder.add_edge(START, "node_extract")
-    builder.add_edge("node_load_patient", "node_evaluate_rules")
-    builder.add_edge("node_extract", "node_evaluate_rules")
+    builder.add_edge("node_load_patient", "node_merge_patient_context")
+    builder.add_edge("node_extract", "node_merge_patient_context")
+    builder.add_edge("node_merge_patient_context", "node_evaluate_rules")
     builder.add_edge("node_evaluate_rules", "node_conditional_retrieve")
     builder.add_conditional_edges(
         "node_conditional_retrieve",

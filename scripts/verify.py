@@ -676,6 +676,7 @@ def check_patient_context(token: str | None) -> None:
         )
         assert payload.get("expanded_search") is True, payload
         assert "age_unknown_expanded_to_adult" in payload.get("population_notes", []), payload
+        assert payload.get("age_source") == "none", payload
         ok("unknown age: expanded_search=True for ACS query")
 
         # 14.13: взрослый получает взрослую дозировку.
@@ -737,6 +738,50 @@ def check_patient_context(token: str | None) -> None:
             f"{payload}"
         )
         ok("adult: expanded_search=False, no unnecessary expansion")
+
+        # 14.18: неизвестный пациент, возраст только в тексте — считается ребёнком.
+        body = recommend(unknown, "мальчик 5 лет, кашель, температура 38.5")
+        rule_ids = [h["rule_id"] for h in body["rule_hits"]]
+        assert "fever-derived" in rule_ids, f"fever-derived expected, got {rule_ids}"
+        assert not any("crb65" in rid for rid in rule_ids), (
+            f"CRB-65 should not fire for child age=5: {rule_ids}"
+        )
+        assert body["patient_age"] == 5, body["patient_age"]
+        assert not [s for s in body["sources"] if "взросл" in s.lower()], body["sources"]
+        payload = last_recommendation_payload(unknown)
+        assert payload.get("age_source") == "text", f"expected age_source=text: {payload}"
+        assert payload.get("expanded_search") is False, payload
+        ok("text age extraction: 'мальчик 5 лет' -> age_source=text, no CRB-65")
+
+        # 14.19: возраст из FHIR расходится с текстом — побеждает FHIR.
+        body = recommend(elderly, "мальчик 5 лет, кашель")
+        assert body["patient_age"] >= 65, body["patient_age"]
+        payload = last_recommendation_payload(elderly)
+        assert payload.get("age_conflict") is True, f"expected age_conflict=True: {payload}"
+        assert payload.get("age_source") == "fhir", payload
+        ok("age conflict: FHIR wins, age_conflict=True in audit")
+
+        # 14.20: rule_hits несут sources в /recommend и в SSE done.
+        body = recommend(PATIENT_ID, "диагноз пневмония, ЧДД 32")
+        assert "pneumonia-crb65-score-1" in {h["rule_id"] for h in body["rule_hits"]}
+        for hit in body["rule_hits"]:
+            assert hit.get("sources"), f"rule_hit without sources: {hit}"
+        payload = last_recommendation_payload(PATIENT_ID)
+        assert (payload.get("age_source"), payload.get("age_conflict")) == ("fhir", False), payload
+        assert payload.get("rules_with_missing_sources") == [], payload
+        with client.stream(
+            "GET",
+            f"{GATEWAY}/recommend/stream",
+            params={"patient_id": PATIENT_ID, "text": "диагноз пневмония, ЧДД 32"},
+            headers=_auth_headers(token),
+        ) as r:
+            assert r.status_code == 200, f"stream -> {r.status_code}"
+            events = _parse_sse_events(list(r.iter_lines()))
+        steps = [data.get("node") for name, data in events if name == "step"]
+        assert steps == ["extract", "rules", "retrieve", "generate"], steps
+        done = next(data for name, data in events if name == "done")
+        assert done["hits"] and all(h.get("sources") for h in done["hits"]), done["hits"]
+        ok("rule_hits contain sources (/recommend and /stream)")
 
 
 def main() -> int:

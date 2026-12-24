@@ -216,12 +216,8 @@ def _assert_stream_contract(events: list[tuple[str, dict[str, Any]]]) -> None:
     names = [name for name, _ in events]
     assert "error" not in names, events
     steps = [data.get("node") for name, data in events if name == "step"]
-    assert steps[0] == "extract"
-    assert "rules" in steps
-    assert steps.index("extract") < steps.index("rules")
-    assert "retrieve" in steps
-    assert "generate" in steps
-    assert steps.index("rules") < steps.index("retrieve")
+    # merge_patient_context — внутренний узел, своего step у него нет.
+    assert steps == ["extract", "rules", "retrieve", "generate"]
     generate_at = next(
         i for i, (name, data) in enumerate(events) if name == "step" and data.get("node") == "generate"
     )
@@ -994,6 +990,94 @@ async def test_fallback_accepted_if_new_chunks_even_lower_score(
     assert state["expanded_search"] is True
     assert [c["chunk_id"] for c in state["retrieved"]] == ["a", "c", "b", "d"]
     assert [c["score"] for c in state["retrieved"]] == [0.4, 0.35, 0.3, 0.25]
+
+
+def _age_fact(age: int) -> dict[str, Any]:
+    return {
+        "entity": "patient_age",
+        "canonical_entity": "patient_age",
+        "value": age,
+        "unit": "years",
+        "evidence_quote": f"мальчик {age} лет",
+    }
+
+
+def _set_facts(monkeypatch: pytest.MonkeyPatch, facts: list[dict[str, Any]]) -> None:
+    monkeypatch.setattr(f"{__name__}.EXTRACT_FACTS", facts)
+
+
+@pytest.mark.parametrize(
+    ("birth_date", "age", "source", "conflict", "population"),
+    [
+        (None, 5, "text", False, ["child", "both"]),
+        ("1950-01-01", _age_from_birthdate("1950-01-01"), "fhir", True, ["adult", "both"]),
+    ],
+)
+async def test_merged_age_reaches_rules_retrieval_and_audit(
+    client: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    birth_date: str | None,
+    age: int,
+    source: str,
+    conflict: bool,
+    population: list[str],
+) -> None:
+    monkeypatch.setattr(settings, "generate_mode", "template")
+    _set_facts(monkeypatch, [*EXTRACT_FACTS, _age_fact(5)])
+    patient = _fhir_patient(birth_date) if birth_date else {"resourceType": "Patient"}
+    _set_patient(monkeypatch, _FakeResponse(patient))
+    sent = _spy_posts(monkeypatch)
+    body = await _recommend(client, "мальчик 5 лет, кашель")
+
+    assert body["patient_age"] == age
+    assert sent["evaluate"]["patient_age"] == age
+    assert sent["search"]["include_population"] == population
+    payload = sent["event"]["payload"]
+    assert (payload["patient_age"], payload["age_source"], payload["age_conflict"]) == (
+        age,
+        source,
+        conflict,
+    )
+    assert payload["rules_with_missing_sources"] == []
+    assert "merge_context" not in payload["events"]
+    # Демографический факт остаётся в ответе, но не считается клиническим.
+    assert len(body["facts"]) == 3
+    assert "Обнаружено клинических фактов: 2." in body["summary"]
+
+
+async def test_age_state_does_not_leak_to_next_request(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """thread_id = patient_id: возраст из текста прошлого запроса не должен переживать."""
+    monkeypatch.setattr(settings, "generate_mode", "template")
+    _set_patient(monkeypatch, _FakeResponse({"resourceType": "Patient"}))
+    without_age = list(EXTRACT_FACTS)
+    _set_facts(monkeypatch, [_age_fact(5), *without_age])
+    assert (await _recommend(client))["patient_age"] == 5
+    _set_facts(monkeypatch, without_age)
+    assert (await _recommend(client))["patient_age"] is None
+    assert (await _snapshot())["age_source"] == "none"
+
+
+async def test_demographic_only_text_is_insufficient_data(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(settings, "generate_mode", "template")
+    _set_facts(monkeypatch, [_age_fact(45)])
+    mocked_post = httpx.AsyncClient.post
+
+    async def no_hits(self: httpx.AsyncClient, url: Any, *args: Any, **kwargs: Any):
+        if str(url).endswith("/evaluate"):
+            return _FakeResponse({"hits": [], "derived_facts": [], "ruleset_version": "0.9.4"})
+        assert not str(url).endswith("/search"), "retrieval не нужен без клинических фактов"
+        return await mocked_post(self, url, *args, **kwargs)
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", no_hits)
+    body = await _recommend(client, "пациент 45 лет")
+    assert body["summary"].startswith("Недостаточно клинических данных")
+    assert body["requires_review"] is True
+    events = await _read_stream(client)
+    assert [d["node"] for n, d in events if n == "step"] == ["extract", "rules", "generate"]
 
 
 def _live_gateway_url() -> str:

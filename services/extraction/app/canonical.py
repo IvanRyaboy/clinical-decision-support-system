@@ -82,6 +82,20 @@ CANONICAL_MAP: dict[str, str] = {
     "желудочно кишечное кровотечение": "gi_bleeding",
     "gi bleeding": "gi_bleeding",
     "язвенная болезнь": "gi_bleeding",
+    # Демография. Страховка на случай, если модель назовёт entity не «patient_age»:
+    # без числового value такой факт на возраст не влияет. «ребёнок» нормализуется в «ребенок».
+    "возраст": "patient_age",
+    "возраст пациента": "patient_age",
+    "пациент": "patient_age",
+    "лет": "patient_age",
+    "год": "patient_age",
+    "года": "patient_age",
+    "мальчик": "patient_age",
+    "девочка": "patient_age",
+    "ребенок": "patient_age",
+    "мужчина": "patient_age",
+    "женщина": "patient_age",
+    "age": "patient_age",
 }
 
 _CANONICAL_NAMES = frozenset(CANONICAL_MAP.values())

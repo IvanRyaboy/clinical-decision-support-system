@@ -142,6 +142,57 @@ async def test_real_llm_clear_consciousness_is_not_confusion():
 
 @pytest.mark.integration_llm
 @_needs_llm
+@pytest.mark.parametrize(
+    ("text", "age", "quote"),
+    [
+        ("мальчик 5 лет, кашель", 5, "5 лет"),
+        ("пациент 70 лет, боль в груди", 70, "70 лет"),
+        ("ребёнок 3 лет, лихорадка", 3, "3 лет"),
+        ("женщина 45 лет", 45, "45 лет"),
+    ],
+)
+async def test_real_llm_patient_age(text: str, age: int, quote: str):
+    facts = await _real_facts(text)
+    found = facts.get("patient_age", [])
+    assert found, facts
+    assert float(found[0].value) == age
+    assert quote in found[0].evidence_quote
+
+
+@pytest.mark.integration_llm
+@_needs_llm
+@pytest.mark.parametrize(
+    "text",
+    [
+        "противопоказан детям до 15 лет, аспирин",
+        "болеет гипертонической болезнью 10 лет, кашель",
+    ],
+)
+async def test_real_llm_no_patient_age_from_limits_or_durations(text: str):
+    facts = await _real_facts(text)
+    assert all(f.value is None for f in facts.get("patient_age", [])), facts
+
+
+@pytest.mark.integration_llm
+@_needs_llm
+async def test_real_llm_newborn_without_number_is_not_adult():
+    facts = await _real_facts("новорождённый, кашель")
+    assert all(
+        f.value is None or float(f.value) < 1 for f in facts.get("patient_age", [])
+    ), facts
+
+
+@pytest.mark.integration_llm
+@_needs_llm
+async def test_real_llm_infant_age_in_months():
+    facts = await _real_facts("грудничок 6 месяцев, кашель")
+    found = facts.get("patient_age", [])
+    assert found, facts
+    assert float(found[0].value) < 1 or "month" in str(found[0].unit), facts
+
+
+@pytest.mark.integration_llm
+@_needs_llm
 async def test_real_llm_dyspnea_is_not_respiratory_rate():
     facts = await _real_facts("одышка")
     assert "dyspnea" in facts, facts
