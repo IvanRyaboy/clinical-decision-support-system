@@ -306,9 +306,89 @@ def test_uri_antibiotics() -> None:
 
 
 def test_aspirin_reye() -> None:
-    hits, _ = evaluate(RULESET, [_fact("aspirin")])
+    hits, _ = evaluate(RULESET, [_fact("aspirin")], patient_age=10)
     hit = next(item for item in hits if item.rule_id == "aspirin-reye-info")
     assert hit.severity == "info"
+
+
+def test_aspirin_reye_adult_excluded() -> None:
+    hits, _ = evaluate(RULESET, [_fact("aspirin")], patient_age=45)
+    assert "aspirin-reye-info" not in _ids(hits)
+
+
+def test_aspirin_reye_child() -> None:
+    hits, _ = evaluate(RULESET, [_fact("aspirin")], patient_age=10)
+    assert "aspirin-reye-info" in _ids(hits)
+
+
+def test_aspirin_reye_age_none_excluded() -> None:
+    hits, _ = evaluate(RULESET, [_fact("aspirin")], patient_age=None)
+    assert "aspirin-reye-info" not in _ids(hits)
+
+
+def test_aspirin_reye_age_18_boundary() -> None:
+    hits, _ = evaluate(RULESET, [_fact("aspirin")], patient_age=18)
+    assert "aspirin-reye-info" not in _ids(hits)
+
+
+def test_aspirin_reye_age_17() -> None:
+    hits, _ = evaluate(RULESET, [_fact("aspirin")], patient_age=17)
+    assert "aspirin-reye-info" in _ids(hits)
+
+
+def _cough_ids(*, duration: float | None = None, patient_age: int | None = None) -> list[str]:
+    facts = [_fact("cough")]
+    if duration is not None:
+        facts.append(_fact("cough_duration_days", value=duration))
+    hits, _ = evaluate(RULESET, facts, patient_age=patient_age)
+    return _ids(hits)
+
+
+def test_cough_chronic_adult_4_weeks() -> None:
+    hits, _ = evaluate(
+        RULESET,
+        [_fact("cough"), _fact("cough_duration_days", value=28)],
+        patient_age=45,
+    )
+    ids = _ids(hits)
+    assert "cough-chronic-adult" in ids
+    assert "cough-chronic-child" not in ids
+    hit = next(item for item in hits if item.rule_id == "cough-chronic-adult")
+    assert hit.severity == "warning"
+
+
+def test_cough_chronic_child_4_weeks() -> None:
+    ids = _cough_ids(duration=28, patient_age=10)
+    assert "cough-chronic-child" in ids
+    assert "cough-chronic-adult" not in ids
+
+
+def test_cough_chronic_boundary_21() -> None:
+    assert "cough-chronic-adult" not in _cough_ids(duration=21, patient_age=45)
+    assert "cough-chronic-child" not in _cough_ids(duration=21, patient_age=10)
+
+
+def test_cough_chronic_boundary_22() -> None:
+    assert "cough-chronic-adult" in _cough_ids(duration=22, patient_age=45)
+    assert "cough-chronic-child" in _cough_ids(duration=22, patient_age=10)
+
+
+def test_cough_chronic_age_none() -> None:
+    ids = _cough_ids(duration=28, patient_age=None)
+    assert "cough-chronic-adult" not in ids
+    assert "cough-chronic-child" not in ids
+
+
+def test_cough_chronic_no_duration() -> None:
+    ids = _cough_ids(patient_age=45)
+    assert "cough-chronic-adult" not in ids
+    assert "cough-chronic-child" not in ids
+
+
+def test_cough_acute_3_days() -> None:
+    ids = _cough_ids(duration=3, patient_age=45)
+    assert "cough-chronic-adult" not in ids
+    assert "cough-chronic-child" not in ids
 
 
 def test_assertion_status_absent_not_matched() -> None:
@@ -514,8 +594,8 @@ def test_urgency_single_bp_supporting_facts_deduped() -> None:
 
 
 def test_ruleset_version_updated() -> None:
-    assert RULESET.ruleset_version == "0.9.8"
-    assert len(RULESET.rules) == 23
+    assert RULESET.ruleset_version == "0.9.9"
+    assert len(RULESET.rules) == 25
 
 
 def test_patient_age_pseudo_fact() -> None:
@@ -808,6 +888,7 @@ def test_priority_order() -> None:
             _fact("liver_failure"),
             _fact("oxygen_saturation", value=90),
         ],
+        patient_age=10,
     )
     ids = _ids(hits)
     assert ids.index("paracetamol-liver-critical") < ids.index("hypoxia-hospitalization")

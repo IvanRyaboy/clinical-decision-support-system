@@ -476,7 +476,7 @@ async def test_pneumonia_found_for_adult(
 
 def test_corpus_population_tags() -> None:
     tags = {chunk["id"]: chunk.get("population") for chunk in load_chunks(DEFAULT_PATH)}
-    assert len(tags) == 26
+    assert len(tags) == 28
     assert tags["fever-child-kawasaki-001"] == "child"
     assert set(tags.values()) == {"child", "adult", "both"}
     assert tags["cough-child-001"] == tags["pneumonia-child-001"] == "child"
@@ -511,7 +511,7 @@ def test_load_chunks_rejects_bad_population(tmp_path: Path, value: str) -> None:
 
 def test_corpus_is_well_formed() -> None:
     chunks = load_chunks(DEFAULT_PATH)
-    assert len(chunks) == 26
+    assert len(chunks) == 28
     for chunk in chunks:
         assert chunk["section"]
         # Верхняя граница равна _RETRIEVED_TEXT_LIMIT gateway: чанк уходит в промпт целиком.

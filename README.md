@@ -206,6 +206,7 @@ curl.exe -i "$env:LLM_BASE_URL/models" -H "Authorization: Bearer $env:DEEPSEEK_A
 | `cough` | кашель |
 | `fever` | лихорадка, повышенная температура, лихорадит, температурит, febrile, fever_symptom |
 | `fever_duration_days` | длительность лихорадки, длительность температуры, fever duration; «лихорадит» / «температурит» с `value` в днях |
+| `cough_duration_days` | длительность кашля, cough duration; «кашляет» с `value` в днях |
 | `headache` | головная боль |
 | `dyspnea` | одышка |
 | `chest_pain` | боль в груди |
@@ -290,14 +291,14 @@ Gateway собирает рекомендацию узлом `node_generate`. Р
 
 ### Корпус и ingest
 
-Корпус — `data/guidelines/synthetic_v1.jsonl` (26 чанков по 200–600 символов), лежит в git.
+Корпус — `data/guidelines/synthetic_v1.jsonl` (28 чанков по 200–600 символов), лежит в git.
 Поля: `id`, `source`, `section`, `text`, `population` (см. «Population tags»).
 
 ```bash
 docker compose build                 # после обновления кода фазы 7: новые зависимости
 docker compose up -d
 docker compose run --rm retrieval python scripts/ingest_guidelines.py
-# Ingested 26 chunks into guidelines, dim=384
+# Ingested 28 chunks into guidelines, dim=384
 ```
 
 `data/` и `scripts/` уже смонтированы в контейнеры, дополнительный `-v` не нужен.
@@ -327,8 +328,8 @@ docker compose run --rm retrieval python scripts/ingest_guidelines.py
 
 | population | чанки |
 |---|---|
-| `child` (7) | `fever-child-001`, `fever-child-kawasaki-001`, `cough-child-001`, `pneumonia-child-001`, `paracetamol-child-001`, `ibuprofen-child-001`, `asthma-child-001` |
-| `adult` (15) | `fever-adult-001`, `fever-adult-002`, `arvi-001`, `cough-adult-001`, `pneumonia-crb65-001`, `pneumonia-hosp-001`, `htn-crisis-001`, `bp-norms-001`, `acs-001`, `acs-002`, `hypertensive-crisis-001`, `hypertension-001`, `paracetamol-adult-001`, `ibuprofen-adult-001`, `asthma-adult-001` |
+| `child` (8) | `fever-child-001`, `fever-child-kawasaki-001`, `cough-child-001`, `cough-chronic-child-001`, `pneumonia-child-001`, `paracetamol-child-001`, `ibuprofen-child-001`, `asthma-child-001` |
+| `adult` (16) | `fever-adult-001`, `fever-adult-002`, `arvi-001`, `cough-adult-001`, `cough-chronic-adult-001`, `pneumonia-crb65-001`, `pneumonia-hosp-001`, `htn-crisis-001`, `bp-norms-001`, `acs-001`, `acs-002`, `hypertensive-crisis-001`, `hypertension-001`, `paracetamol-adult-001`, `ibuprofen-adult-001`, `asthma-adult-001` |
 | `both` (4) | `aspirin-001`, `dyspnea-001`, `antibiotics-arvi-001`, `mono-001` |
 
 - Парацетамол, ибупрофен и астма разделены по возрасту: дозировки и пороги различаются.
@@ -542,7 +543,9 @@ Invoke-RestMethod -Method Post http://127.0.0.1:8003/search -ContentType 'applic
 | `uri-no-antibiotics-warning` | warning | ОРВИ + антибиотик | Антибиотики при ОРВИ |
 | `pneumonia-antibiotics-info` | info | диагноз пневмония | Внебольничная пневмония; Пневмония (дети) |
 | `fever-cough-workup-info` | info | `fever_present` + кашель | Кашель у взрослых; Кашель у детей; Внебольничная пневмония; Пневмония (дети) |
-| `aspirin-reye-info` | info | аспирин | Ацетилсалициловая кислота |
+| `aspirin-reye-info` | info | аспирин + `patient_age` < 18 | Ацетилсалициловая кислота |
+| `cough-chronic-adult` | warning | кашель + `cough_duration_days` > 21 + `patient_age` ≥ 18, priority 22 | Хронический кашель (взрослые) |
+| `cough-chronic-child` | warning | кашель + `cough_duration_days` > 21 + `patient_age` < 18, priority 22 | Хронический кашель (дети) |
 | `hypertensive-crisis` | critical | SBP ≥ 180 OR DBP ≥ 120, priority 0 | Гипертонический криз |
 | `hypertensive-urgency` | warning | (SBP ≥ 160 OR DBP ≥ 100) AND (SBP < 180 AND DBP < 120), priority 15 | Гипертония |
 | `crb65-confusion` | info | derived: пневмония + возраст ≥ 18 + `confusion` → `crb65_confusion`, priority 8 | Внебольничная пневмония |
@@ -552,7 +555,15 @@ Invoke-RestMethod -Method Post http://127.0.0.1:8003/search -ContentType 'applic
 | `pneumonia-crb65-score-1` | warning | пневмония + возраст ≥ 18 + ровно 1 компонент CRB-65, priority 12 | Внебольничная пневмония |
 | `pneumonia-crb65-score-2-plus` | critical | пневмония + возраст ≥ 18 + 2 и более компонентов CRB-65, priority 5 | Внебольничная пневмония |
 
-Всего 23 правила, `ruleset_version` 0.9.8.
+Всего 25 правил, `ruleset_version` 0.9.9.
+
+Хронический кашель и гейт аспирина (v0.10.8, фаза 10j):
+
+- `aspirin-reye-info` срабатывает только при `patient_age` < 18. Взрослый пациент не видит
+  pediatric-предупреждение. При `patient_age` = None правило молчит: возраст не подтверждён.
+- `cough-chronic-adult` (warning): кашель + длительность > 21 дня + возраст ≥ 18.
+- `cough-chronic-child` (warning): кашель + длительность > 21 дня + возраст < 18.
+- Корпус: 28 чанков (`cough-chronic-adult-001`, `cough-chronic-child-001`).
 
 Лихорадка без термометрии и неизвестная длительность (v0.9.7, фаза 10i):
 
@@ -590,7 +601,7 @@ Invoke-RestMethod -Method Post http://127.0.0.1:8003/search -ContentType 'applic
   при подозрении на пневмонию оценить тяжесть по валидной для возраста шкале и обсудить с врачом
   показания к госпитализации.»
 
-Проверка: `GET http://127.0.0.1:8002/health` (`ruleset_loaded`, `rules_count=23`), `GET http://127.0.0.1:8002/rules`. Если rules-сервис недоступен, `/recommend` отвечает 200 с пустыми `rule_hits`.
+Проверка: `GET http://127.0.0.1:8002/health` (`ruleset_loaded`, `rules_count=25`), `GET http://127.0.0.1:8002/rules`. Если rules-сервис недоступен, `/recommend` отвечает 200 с пустыми `rule_hits`.
 
 ### DSL count
 
@@ -671,7 +682,7 @@ Invoke-RestMethod -Method Post http://127.0.0.1:8003/search -ContentType 'applic
 - Multi-BP: условия сопоставляются с фактами независимо. При двух измерениях АД в одном тексте возможно двойное срабатывание `hypertensive-crisis` + `hypertensive-urgency`: пороги warning набираются из разных измерений, а криз по одному измерению не подавляет warning по другому. Нужен same-fact grouping в evaluator — фаза 9.x.
 - `_render_explanation` берёт `{value}` и `{entity}` из `matched[0]` — первого факта, найденного по `all`. Для правил, где триггеры в `any`, а в `all` только ограничители (guards), в текст может попасть значение guard вместо триггера (`hypertensive-urgency` на «АД 120/80, повторно АД 170/95» показывал 120/80). С ruleset 0.8.4 `{value}` из `hypertensive-urgency` убран. Для других правил такого вида решение отложено до фазы 9.x (same-fact grouping или rule-level `render_value_from`). У `hypertensive-crisis` (только `any`) `{value}` — значение факта по первому сработавшему условию.
 - `supporting_facts` и `trace.matched_facts` дедуплицируются по `(entity, canonical_entity, value, unit, assertion_status, evidence_quote)`: факт, прошедший несколько условий, указывается один раз.
-- Многошаговый forward chaining (> 1 прохода) не реализован. Для текущих 23 правил достаточно; при росте — durable_rules/Drools.
+- Многошаговый forward chaining (> 1 прохода) не реализован. Для текущих 25 правил достаточно; при росте — durable_rules/Drools.
 - Шкала CRB-65 в фазе 8 отсутствовала; полная версия добавлена в фазе 10b (см. «CRB-65 полный»).
 - Правила опираются на `canonical_entity`, не на SNOMED/LOINC/RxNorm. Терминологический grounding — фаза 10.
 - Отдельного UI-экрана «Правила» нет: hits видны в RecommendPanel в ответе `/recommend` и в SSE `done.hits`.
@@ -792,6 +803,10 @@ Invoke-RestMethod -Method Post http://127.0.0.1:8003/search -ContentType 'applic
 - Extraction извлекает `fever_duration_days` (число дней, `unit="days"`) из фраз «болеет 5 дней»,
   «лихорадит 3 суток», «болеет неделю». Не извлекается из длительности других симптомов («кашель
   3 недели»), из анамнеза («гипертония 10 лет») и из «несколько дней».
+- Extraction извлекает `cough_duration_days` из «кашель 4 недели» → 28, «кашляет месяц» → 30,
+  «кашель 3 дня» → 3. Не извлекается из «температура 5 дней» (это `fever_duration_days`) и из
+  анамнеза («ХОБЛ 10 лет»). Для длительности entity — «кашляет» / «длительность кашля», не
+  «кашель»: «кашель» остаётся симптомом `cough`.
 - `patient_age_months` — поле `RuleEvaluationRequest`, только для правил о младенцах. Берётся из
   того же источника, что и `patient_age` (`birthDate` из FHIR, иначе факт из текста). В
   `Recommendation`, audit и population-фильтр не входит.
@@ -950,6 +965,14 @@ Invoke-RestMethod -Method Post http://127.0.0.1:8003/search -ContentType 'applic
   `present`, и как `absent`.
 - Факт `fever` present включает `fever_present`, даже если названа температура ниже 38.0
   («лихорадит, утром 37.2»): слово врача важнее одного измерения.
+
+### Ограничения фазы 10j
+
+- Pediatric PEWS не реализован (defer).
+- Хронический кашель: граница «3 недели» (> 21 дня) — по клиническим рекомендациям. У детей часто
+  используется «> 3–4 недель» — в чанке указано, в правиле строго > 21.
+- `aspirin-reye-info` при `patient_age` = None не срабатывает (возраст не подтверждён).
+  Консервативно: без возраста pediatric-напоминание не показывается.
 
 ## Authentication (phase 6b)
 
@@ -1224,6 +1247,9 @@ Docker Desktop на Windows пробрасывает порты только н�
   `GET /patient/{id}` только с Bearer JWT, `--prefix` / `--domain` в очистке пользователей.
 - v0.10.7 — фаза 11d-fix-3: Bearer JWT на audit `/events` и `/event` (фильтр по `actor_id`),
   на extraction `/extract`; `thread_id=uuid4()` на каждый запрос рекомендации.
+- v0.10.8 — фаза 10j: `aspirin-reye-info` только при `patient_age` < 18; извлечение
+  `cough_duration_days`; правила `cough-chronic-adult` / `cough-chronic-child`; 25 правил,
+  ruleset 0.9.9, 28 чанков.
 
 ## Структура проекта
 

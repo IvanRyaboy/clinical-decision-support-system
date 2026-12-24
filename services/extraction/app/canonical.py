@@ -86,11 +86,16 @@ CANONICAL_MAP: dict[str, str] = {
     "желудочно кишечное кровотечение": "gi_bleeding",
     "gi bleeding": "gi_bleeding",
     "язвенная болезнь": "gi_bleeding",
-    # Длительность лихорадки. Длительность кашля не извлекается: «кашель» — это cough.
+    # Длительность лихорадки.
     "длительность лихорадки": "fever_duration_days",
     "длительность температуры": "fever_duration_days",
     "fever duration": "fever_duration_days",
     "fever_duration": "fever_duration_days",
+    # Длительность кашля. «кашель» остаётся симптомом cough; «кашляет» — глагол длительности.
+    "длительность кашля": "cough_duration_days",
+    "кашляет": "cough_duration_days",
+    "cough duration": "cough_duration_days",
+    "cough_duration": "cough_duration_days",
     # Демография. Страховка на случай, если модель назовёт entity не «patient_age»:
     # без числового value такой факт на возраст не влияет. «ребёнок» нормализуется в «ребенок».
     "возраст": "patient_age",
@@ -153,11 +158,15 @@ def deduplicate(facts: list[ClinicalFact]) -> list[ClinicalFact]:
 
 
 def _canonical_for(fact: ClinicalFact) -> str:
-    """canonicalize() плюс один случай, где имени мало: «лихорадит» со сроком в днях."""
+    """canonicalize() плюс случаи, где имени мало: глагол симптома со сроком в днях."""
     name = canonicalize(fact.entity)
     unit = str(fact.unit or "").lower()
-    if name == "fever" and fact.value is not None and unit.startswith(("day", "дн", "ден", "сут")):
+    has_days = fact.value is not None and unit.startswith(("day", "дн", "ден", "сут"))
+    if name == "fever" and has_days:
         return "fever_duration_days"
+    # «кашляет» без числа дней — симптом кашля, не длительность.
+    if _normalize(fact.entity) == "кашляет":
+        return "cough_duration_days" if has_days else "cough"
     return name
 
 

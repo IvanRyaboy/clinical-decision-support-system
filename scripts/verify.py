@@ -3,7 +3,7 @@
 Шаги: health, auth, login, gateway /recommend, SSE-стрим, audit (цепочка хэшей),
 audit actor_id, identity (JWT), extraction (stub / llm), auth /extract и /events, SSE streaming generate,
 retrieval (hybrid search), recommend с источниками (нужен выполненный ingest),
-rules DSL (derived facts, BP-операторы, count, not_exists, 23 правила), patient context (FHIR Patient,
+rules DSL (derived facts, BP-операторы, count, not_exists, 25 правил), patient context (FHIR Patient,
 CRB-65, age-aware retrieval, population-фильтр), PII masking.
 Выход с кодом 1 при первой ошибке.
 
@@ -562,12 +562,12 @@ def check_rules_cases(token: str | None) -> None:
         assert health_body.get("status") == "ok", health_body
         checks = health_body.get("checks") or {}
         assert checks.get("ruleset_loaded") is True, checks
-        assert checks.get("rules_count") == 23, checks
+        assert checks.get("rules_count") == 25, checks
         listed = client.get("http://127.0.0.1:8002/rules")
         assert listed.status_code == 200, f"GET /rules -> {listed.status_code}: {listed.text[:200]}"
-        assert listed.json().get("ruleset_version") == "0.9.8", listed.json()
+        assert listed.json().get("ruleset_version") == "0.9.9", listed.json()
         rules = listed.json().get("rules") or []
-        assert len(rules) == 23, f"GET /rules: ожидалось 23 правила, получено {len(rules)}"
+        assert len(rules) == 25, f"GET /rules: ожидалось 25 правил, получено {len(rules)}"
 
         for text, expected_ids, expect_critical in cases:
             r = client.post(
@@ -1178,6 +1178,42 @@ def check_patient_context(token: str | None) -> None:
         ids = found_ids("пневмония, кашель, температура 38.5", ["adult", "both"])
         assert any("pneumonia" in cid for cid in ids), f"pneumonia not in top-5: {ids}"
         ok("retrieval: pneumonia in top-5 for adult query")
+
+        # 14.45: aspirin-reye-info gate — взрослый не видит pediatric-напоминание.
+        aspirin_adult = recommend(PATIENT_ID, "принимает аспирин 100 мг")
+        rule_ids = [h["rule_id"] for h in aspirin_adult["rule_hits"]]
+        assert "aspirin-reye-info" not in rule_ids, f"aspirin-reye fires for adult: {rule_ids}"
+        ok("adult + aspirin: aspirin-reye-info does not fire")
+
+        # 14.46: ребёнок + аспирин — aspirin-reye-info fires.
+        aspirin_child = recommend(child, "принимает аспирин 100 мг")
+        rule_ids = [h["rule_id"] for h in aspirin_child["rule_hits"]]
+        assert "aspirin-reye-info" in rule_ids, f"aspirin-reye should fire for child: {rule_ids}"
+        ok("child + aspirin: aspirin-reye-info fires")
+
+        # 14.47: хронический кашель у взрослого.
+        body = recommend(PATIENT_ID, "кашель 4 недели, курит")
+        rule_ids = [h["rule_id"] for h in body.get("rule_hits", [])]
+        assert "cough-chronic-adult" in rule_ids, f"expected chronic cough adult: {rule_ids}"
+        assert "cough-chronic-child" not in rule_ids
+        ok("adult chronic cough: cough-chronic-adult fires")
+
+        # 14.48: хронический кашель у ребёнка.
+        body = recommend(child, "кашель 5 недель")
+        rule_ids = [h["rule_id"] for h in body.get("rule_hits", [])]
+        assert "cough-chronic-child" in rule_ids, f"expected chronic cough child: {rule_ids}"
+        assert "cough-chronic-adult" not in rule_ids
+        ok("child chronic cough: cough-chronic-child fires")
+
+        # 14.49: острый кашель (3 дня) — chronic не срабатывает.
+        rule_ids = [
+            h["rule_id"]
+            for h in recommend(PATIENT_ID, "кашель 3 дня, температура 37.5")["rule_hits"]
+        ]
+        assert "cough-chronic-adult" not in rule_ids, (
+            f"acute cough should not trigger chronic: {rule_ids}"
+        )
+        ok("acute cough: cough-chronic-adult does not fire")
 
 
 def check_pii_masking(token: str | None) -> None:

@@ -1,5 +1,5 @@
 {
-  "ruleset_version": "0.9.8",
+  "ruleset_version": "0.9.9",
   "created_at": "2025-01-01",
   "description": "Синтетический базовый набор правил CDSS для dev/тестов",
   "rules": [
@@ -240,11 +240,42 @@
       "priority": 40,
       "when": {
         "all": [
-          {"fact": "medication", "op": "==", "value": "aspirin", "assertion_status": "present"}
+          {"fact": "medication", "op": "==", "value": "aspirin", "assertion_status": "present"},
+          {"fact": "patient_age", "op": "<", "value": 18, "assertion_status": "present"}
         ]
       },
       "explanation": "Аспирин противопоказан детям до 15 лет (риск синдрома Рея).",
       "sources": ["Синтетическая сводка CDSS: Ацетилсалициловая кислота"]
+    },
+    {
+      "id": "cough-chronic-adult",
+      "version": "1.0.0",
+      "severity": "warning",
+      "priority": 22,
+      "when": {
+        "all": [
+          {"fact": "cough", "op": "==", "value": null, "assertion_status": "present"},
+          {"fact": "cough_duration_days", "op": ">", "value": 21, "assertion_status": "present"},
+          {"fact": "patient_age", "op": ">=", "value": 18, "assertion_status": "present"}
+        ]
+      },
+      "explanation": "Хронический кашель (> 3 недель) у взрослого — дифференциальная диагностика: ХОБЛ, бронхиальная астма (кашлевой вариант), ГЭРБ, постназальный затек, туберкулёз, рак лёгкого. Требуется рентгенография ОГК и дообследование.",
+      "sources": ["Синтетическая сводка CDSS: Хронический кашель (взрослые)"]
+    },
+    {
+      "id": "cough-chronic-child",
+      "version": "1.0.0",
+      "severity": "warning",
+      "priority": 22,
+      "when": {
+        "all": [
+          {"fact": "cough", "op": "==", "value": null, "assertion_status": "present"},
+          {"fact": "cough_duration_days", "op": ">", "value": 21, "assertion_status": "present"},
+          {"fact": "patient_age", "op": "<", "value": 18, "assertion_status": "present"}
+        ]
+      },
+      "explanation": "Хронический кашель (> 3 недель) у ребёнка — дифференциальная диагностика: бронхиальная астма, инородное тело дыхательных путей, муковисцидоз, первичная цилиарная дискинезия, ГЭРБ, туберкулёз. Требуется дообследование.",
+      "sources": ["Синтетическая сводка CDSS: Хронический кашель (дети)"]
     },
     {
       "id": "crb65-confusion",

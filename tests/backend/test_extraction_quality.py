@@ -265,3 +265,50 @@ async def test_real_llm_dyspnea_is_not_respiratory_rate():
     facts = await _real_facts("одышка")
     assert "dyspnea" in facts, facts
     assert "respiratory_rate" not in facts, facts
+
+
+@pytest.mark.integration_llm
+@_needs_llm
+async def test_real_llm_cough_duration_4_weeks():
+    facts = await _real_facts("кашель 4 недели")
+    assert _present(facts, "cough"), facts
+    found = _present(facts, "cough_duration_days")
+    assert found, facts
+    assert float(found[0].value) == 28
+
+
+@pytest.mark.integration_llm
+@_needs_llm
+async def test_real_llm_cough_duration_month():
+    facts = await _real_facts("кашляет месяц")
+    found = _present(facts, "cough_duration_days")
+    assert found, facts
+    assert float(found[0].value) >= 28
+
+
+@pytest.mark.integration_llm
+@_needs_llm
+async def test_real_llm_cough_duration_3_days():
+    facts = await _real_facts("кашель 3 дня")
+    found = _present(facts, "cough_duration_days")
+    assert found, facts
+    assert float(found[0].value) == 3
+
+
+@pytest.mark.integration_llm
+@_needs_llm
+async def test_real_llm_fever_duration_is_not_cough_duration():
+    facts = await _real_facts("температура 5 дней")
+    found = _present(facts, "fever_duration_days")
+    assert found, facts
+    assert float(found[0].value) == 5
+    assert "cough_duration_days" not in facts, facts
+
+
+@pytest.mark.integration_llm
+@_needs_llm
+async def test_real_llm_cough_duration_not_from_copd_history():
+    facts = await _real_facts("ХОБЛ 10 лет, кашель 2 недели")
+    found = _present(facts, "cough_duration_days")
+    assert found, facts
+    assert float(found[0].value) == 14
