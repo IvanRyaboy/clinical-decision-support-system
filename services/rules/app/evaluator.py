@@ -11,7 +11,7 @@ from .dsl import Rule, RuleCondition, Ruleset
 _ROLE_FACTS = frozenset({"medication", "diagnosis"})
 # Контекст пациента берётся только из параметров запроса. Одноимённые факты из текста
 # отбрасываются: иначе «пациент 70 лет» перебил бы возраст из FHIR в условиях правил.
-_CONTEXT_ENTITIES = frozenset({"patient_age", "patient_sex"})
+_CONTEXT_ENTITIES = frozenset({"patient_age", "patient_age_months", "patient_sex"})
 
 
 def _fact_entity(fact: ClinicalFact) -> str:
@@ -224,18 +224,22 @@ def evaluate(
     initial_facts: list[ClinicalFact],
     patient_age: int | None = None,
     patient_sex: str | None = None,
+    patient_age_months: float | None = None,
 ) -> tuple[list[RuleHit], list[ClinicalFact]]:
     """Один проход: все derived (по priority), затем все action (по working facts).
 
     Derived-правила тоже попадают в hits: врачу нужен след fever-derived, не только
     fever_present. Hits в ответе отсортированы по priority.
 
-    patient_age / patient_sex добавляются в working как pseudo-facts до derived-правил;
+    patient_age / patient_age_months / patient_sex добавляются в working как pseudo-facts
+    до derived-правил;
     в derived_facts они не попадают, но видны в supporting_facts сработавших правил.
     """
     working = [fact for fact in initial_facts if _fact_entity(fact) not in _CONTEXT_ENTITIES]
     if patient_age is not None:
         working.append(_context_fact("patient_age", float(patient_age), "years"))
+    if patient_age_months is not None:
+        working.append(_context_fact("patient_age_months", float(patient_age_months), "months"))
     if patient_sex is not None:
         working.append(_context_fact("patient_sex", patient_sex))
     derived: list[ClinicalFact] = []

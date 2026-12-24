@@ -111,7 +111,11 @@ async def evaluate_rules(body: RuleEvaluationRequest) -> RuleEvaluationResult:
     if ruleset is None:
         raise HTTPException(status_code=503, detail="ruleset not loaded")
     hits, derived = evaluate(
-        ruleset, body.facts, patient_age=body.patient_age, patient_sex=body.patient_sex
+        ruleset,
+        body.facts,
+        patient_age=body.patient_age,
+        patient_sex=body.patient_sex,
+        patient_age_months=body.patient_age_months,
     )
     log.info(
         "rules_evaluated",

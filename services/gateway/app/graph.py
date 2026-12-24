@@ -93,6 +93,19 @@ ATTRIBUTION_PROMPT = (
     "правила о другом состоянии."
 )
 
+RULE_RETELL_PROMPT = (
+    "\n\n═══ КАК ПЕРЕСКАЗЫВАТЬ ПРАВИЛА ═══\n"
+    "1. Если rule_hit сработал — перескажи его explanation как есть. Не оценивай "
+    "«применимо/неприменимо» самостоятельно.\n"
+    "2. Если explanation содержит порог (например «≥ 39.0 °C» или «≥ 5 дней»), а в facts нет "
+    "данных для проверки этого порога (например, длительность лихорадки неизвестна) — НЕ говори "
+    "«порог неприменим». Скажи: «Данных о длительности лихорадки нет; критерий ≥ 5 дней "
+    "оценить невозможно» (или аналог).\n"
+    "3. НЕ исключай диагноз или состояние из дифференциального ряда, если данных недостаточно "
+    "для его оценки. Неизвестные данные ≠ отрицание.\n"
+    "4. Если правило не сработало — не выводи соответствующее предупреждение самостоятельно."
+)
+
 # Только при age_source="text": по той же причине, что и UNKNOWN_AGE_PROMPT.
 TEXT_AGE_PROMPT = (
     "\n\n═══ ВОЗРАСТ ИЗ ТЕКСТА ═══\n"
@@ -114,7 +127,7 @@ EXPANDED_SEARCH_WARNING = (
     "Требуется уточнение возраста."
 )
 
-_RETRIEVED_TEXT_LIMIT = 500
+_RETRIEVED_TEXT_LIMIT = 600
 _RETRIEVAL_TOP_K = 5
 _RETRIEVAL_TIMEOUT = 15.0
 # Добор источника правила: нужен лучший чанк конкретного source, поэтому выдача шире обычной.
@@ -187,6 +200,9 @@ class RecommendationState(TypedDict):
     patient_sex: str | None
     age_conflict: bool
     age_source: str  # "fhir" | "text" | "none"
+    # Возраст в месяцах — только для правил о младенцах; источник тот же, что у patient_age.
+    fhir_age_months: int | None
+    patient_age_months: float | None
     guard_triggered: bool
     # Возраст неизвестен и в retrieved попали взрослые чанки.
     expanded_search: bool
@@ -219,6 +235,8 @@ def initial_state(
         # Сбрасывается на каждый запрос: checkpointer хранит state по patient_id.
         "age_conflict": False,
         "age_source": "none",
+        "fhir_age_months": None,
+        "patient_age_months": None,
         "guard_triggered": False,
         "expanded_search": False,
         "population_notes": [],
@@ -256,6 +274,17 @@ def _age_from_birthdate(birth_date_iso: str) -> int | None:
     return age if age >= 0 else None
 
 
+def _age_months_from_birthdate(birth_date_iso: str) -> int | None:
+    """Полных месяцев на сегодня; None там же, где и у _age_from_birthdate."""
+    try:
+        born = date.fromisoformat(birth_date_iso)
+    except (TypeError, ValueError):
+        return None
+    today = date.today()
+    months = (today.year - born.year) * 12 + today.month - born.month - (today.day < born.day)
+    return months if months >= 0 else None
+
+
 def _sex_from_gender(gender: object) -> str | None:
     """FHIR gender → patient_sex; 'other' и прочее сводится к 'unknown'."""
     if not gender:
@@ -281,6 +310,7 @@ async def node_load_patient(state: RecommendationState) -> dict[str, Any]:
         return {"patient_age": None, "patient_sex": None, "events": events}
     return {
         "patient_age": _age_from_birthdate(patient.get("birthDate")),
+        "fhir_age_months": _age_months_from_birthdate(patient.get("birthDate")),
         "patient_sex": _sex_from_gender(patient.get("gender")),
         "events": events,
     }
@@ -299,8 +329,8 @@ async def node_extract(state: RecommendationState) -> dict[str, Any]:
     }
 
 
-def _parse_text_age(fact: dict[str, Any]) -> int | None:
-    """Полных лет из факта patient_age; None — значения нет или ему нельзя доверять."""
+def _age_number_and_unit(fact: dict[str, Any]) -> tuple[float, str] | None:
+    """Число и unit из факта patient_age; None — значения нет или факт не утверждается."""
     if fact.get("assertion_status") in ("absent", "conditional"):
         return None
     value = fact.get("value")
@@ -315,7 +345,15 @@ def _parse_text_age(fact: dict[str, Any]) -> int | None:
         number = float(value)
     else:
         return None
-    unit = unit.strip().lower()
+    return number, unit.strip().lower()
+
+
+def _parse_text_age(fact: dict[str, Any]) -> int | None:
+    """Полных лет из факта patient_age; None — значения нет или ему нельзя доверять."""
+    parsed = _age_number_and_unit(fact)
+    if parsed is None:
+        return None
+    number, unit = parsed
     # Модель может не перевести в годы: «18 месяцев» не должны стать 18 годами.
     if unit.startswith(("month", "мес")):
         number /= 12
@@ -353,9 +391,38 @@ def _merge_age(state: RecommendationState) -> dict[str, Any]:
     return {"patient_age": None, "age_conflict": False, "age_source": "none"}
 
 
+def _text_age_months(fact: dict[str, Any]) -> float | None:
+    """Возраст из факта patient_age в месяцах, без округления до лет."""
+    parsed = _age_number_and_unit(fact)
+    if parsed is None or _parse_text_age(fact) is None:
+        return None
+    number, unit = parsed
+    if unit.startswith(("month", "мес")):
+        return number
+    if unit.startswith(("week", "нед")):
+        return number * 7 * 12 / 365.25
+    if unit.startswith(("day", "дн", "ден", "сут")):
+        return number * 12 / 365.25
+    return number * 12
+
+
+def _merge_age_months(state: RecommendationState, age_source: str) -> float | None:
+    """Месяцы из того же источника (и того же факта), что и итоговый patient_age."""
+    if age_source == "fhir":
+        return state.get("fhir_age_months")
+    if age_source == "text":
+        for fact in state.get("facts") or []:
+            if fact.get("canonical_entity") == _AGE_ENTITY:
+                months = _text_age_months(fact)
+                if months is not None:
+                    return months
+    return None
+
+
 async def node_merge_patient_context(state: RecommendationState) -> dict[str, Any]:
     # Внутренний шаг: в events и SSE step не попадает.
-    return _merge_age(state)
+    merged = _merge_age(state)
+    return {**merged, "patient_age_months": _merge_age_months(state, merged["age_source"])}
 
 
 def _clinical_facts(state: RecommendationState) -> list[dict]:
@@ -390,6 +457,7 @@ async def node_evaluate_rules(state: RecommendationState) -> dict[str, Any]:
         patient_id=state["patient_id"],
         facts=facts,
         patient_age=state.get("patient_age"),
+        patient_age_months=state.get("patient_age_months"),
         patient_sex=state.get("patient_sex"),
     )
     events = [*state.get("events", []), "rules"]
@@ -781,7 +849,7 @@ def build_generate_messages(state: RecommendationState) -> list[dict[str, str]]:
         system_prompt += UNKNOWN_AGE_PROMPT
     if state.get("age_source") == "text":
         system_prompt += TEXT_AGE_PROMPT
-    system_prompt += ATTRIBUTION_PROMPT
+    system_prompt += ATTRIBUTION_PROMPT + RULE_RETELL_PROMPT
     return [
         {"role": "system", "content": system_prompt},
         {

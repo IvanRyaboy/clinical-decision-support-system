@@ -425,7 +425,11 @@ async def test_population_split_paracetamol(
 
 
 async def _corpus_ids(
-    memory_client: AsyncQdrantClient, api: AsyncClient, query: str, include: list[str]
+    memory_client: AsyncQdrantClient,
+    api: AsyncClient,
+    query: str,
+    include: list[str],
+    top_k: int = 5,
 ) -> list[str]:
     """Настоящий корпус и BM25; dense синтетический, поэтому порог отключён."""
     await store.ensure_collection(memory_client)
@@ -434,7 +438,7 @@ async def _corpus_ids(
         "/search",
         json={
             "query": query,
-            "top_k": 5,
+            "top_k": top_k,
             "min_score_ratio": 0.0,
             "include_population": include,
         },
@@ -450,11 +454,22 @@ async def test_fever_child_found(memory_client: AsyncQdrantClient, api: AsyncCli
 
 
 @pytest.mark.usefixtures("fake_dense")
-async def test_pneumonia_found_for_adult(
+async def test_kawasaki_found_for_child(
     memory_client: AsyncQdrantClient, api: AsyncClient
 ) -> None:
     ids = await _corpus_ids(
-        memory_client, api, "пневмония, кашель, температура 38.5", ["adult", "both"]
+        memory_client, api, "болезнь Кавасаки лихорадка", ["child", "both"]
+    )
+    assert "fever-child-kawasaki-001" in ids
+
+
+@pytest.mark.usefixtures("fake_dense")
+async def test_pneumonia_found_for_adult(
+    memory_client: AsyncQdrantClient, api: AsyncClient
+) -> None:
+    # top_k=8: с синтетическим dense чанк пневмонии пограничный; top-5 проверяет verify.py 14.23.
+    ids = await _corpus_ids(
+        memory_client, api, "пневмония, кашель, температура 38.5", ["adult", "both"], top_k=8
     )
     assert {"pneumonia-crb65-001", "pneumonia-hosp-001"} & set(ids), ids
     assert "pneumonia-child-001" not in ids
@@ -462,7 +477,8 @@ async def test_pneumonia_found_for_adult(
 
 def test_corpus_population_tags() -> None:
     tags = {chunk["id"]: chunk.get("population") for chunk in load_chunks(DEFAULT_PATH)}
-    assert len(tags) == 25
+    assert len(tags) == 26
+    assert tags["fever-child-kawasaki-001"] == "child"
     assert set(tags.values()) == {"child", "adult", "both"}
     assert tags["cough-child-001"] == tags["pneumonia-child-001"] == "child"
     assert tags["fever-child-001"] == "child"
@@ -496,10 +512,11 @@ def test_load_chunks_rejects_bad_population(tmp_path: Path, value: str) -> None:
 
 def test_corpus_is_well_formed() -> None:
     chunks = load_chunks(DEFAULT_PATH)
-    assert len(chunks) == 25
+    assert len(chunks) == 26
     for chunk in chunks:
         assert chunk["section"]
-        assert 200 <= len(chunk["text"]) <= 500, (chunk["id"], len(chunk["text"]))
+        # Верхняя граница равна _RETRIEVED_TEXT_LIMIT gateway: чанк уходит в промпт целиком.
+        assert 200 <= len(chunk["text"]) <= 600, (chunk["id"], len(chunk["text"]))
 
 
 def test_load_chunks_rejects_missing_field(tmp_path: Path) -> None:

@@ -62,6 +62,8 @@ class RuleEvaluationRequest(BaseModel):
     facts: list[ClinicalFact]
     # Контекст из EHR; в evaluator превращается в pseudo-facts.
     patient_age: int | None = None
+    # Только для порогов младенцев: patient_age в полных годах не различает 2 и 11 месяцев.
+    patient_age_months: float | None = None
     patient_sex: Literal["male", "female", "unknown"] | None = None
 
 

@@ -80,7 +80,9 @@ def test_fever_child_info_fires_age_10() -> None:
     hits, _ = evaluate(RULESET, [_fact("body_temperature", value=38.5)], patient_age=10)
     hit = next(item for item in hits if item.rule_id == "fever-child-info")
     assert hit.severity == "info"
-    assert "Кавасаки" in hit.explanation
+    assert hit.rule_version == "2.0.0"
+    assert "Кавасаки" not in hit.explanation
+    assert "3 месяцев" not in hit.explanation
     assert hit.sources == ["Синтетическая сводка CDSS: Лихорадка у детей"]
     assert "fever-prolonged-info" not in _ids(hits)
 
@@ -97,6 +99,76 @@ def test_fever_child_info_age_18_boundary() -> None:
 
 def test_fever_child_info_age_17() -> None:
     assert _fever_ids(17) == ["fever-derived", "fever-child-info"]
+
+
+AGE_3MO = "fever-child-age-3mo"
+CHILD_INFO = "fever-child-info"
+KAWASAKI = "fever-child-kawasaki"
+
+
+def _child_fever(
+    age: int | None, *, months: float | None = None, days: float | str | None = None
+):
+    facts = [_fact("body_temperature", value=38.5)]
+    if days is not None:
+        facts.append(_fact("fever_duration_days", value=days))
+    hits, _ = evaluate(RULESET, facts, patient_age=age, patient_age_months=months)
+    return hits
+
+
+def test_fever_child_age_3mo_critical() -> None:
+    hits = _child_fever(0, months=2.04)
+    assert _ids(hits) == ["fever-child-age-3mo", "fever-derived", CHILD_INFO]
+    assert hits[0].severity == "critical"
+    assert "ehr:patient_age_months" in [f.evidence_quote for f in hits[0].supporting_facts]
+
+
+@pytest.mark.parametrize(
+    ("age", "months"), [(0, 3), (0, 6), (0, 11), (1, 12), (2, 24), (10, 120), (0, None)]
+)
+def test_fever_child_age_3mo_not_older(age: int, months: float | None) -> None:
+    """Порог — месяцы: «patient_age < 3» сработал бы на двухлетнем."""
+    ids = _ids(_child_fever(age, months=months))
+    assert AGE_3MO not in ids
+    assert CHILD_INFO in ids
+
+
+def test_fever_child_age_3mo_needs_fever() -> None:
+    hits, _ = evaluate(RULESET, [], patient_age=0, patient_age_months=2)
+    assert hits == []
+
+
+@pytest.mark.parametrize("days", [5, "5", 5.5, 14])
+def test_fever_child_kawasaki_5days(days: float | str) -> None:
+    hits = _child_fever(10, days=days)
+    assert _ids(hits) == ["fever-derived", KAWASAKI, CHILD_INFO]
+    hit = hits[1]
+    assert hit.severity == "warning"
+    assert hit.sources == ["Синтетическая сводка CDSS: Болезнь Кавасаки"]
+
+
+@pytest.mark.parametrize("days", [3, 4, 4.5])
+def test_fever_child_kawasaki_below_threshold(days: float) -> None:
+    assert KAWASAKI not in _ids(_child_fever(10, days=days))
+
+
+def test_fever_child_kawasaki_no_duration() -> None:
+    assert KAWASAKI not in _ids(_child_fever(10))
+
+
+def test_fever_child_kawasaki_adult_excluded() -> None:
+    ids = _ids(_child_fever(45, days=7))
+    assert KAWASAKI not in ids
+    assert "fever-prolonged-info" in ids
+
+
+def test_fever_child_age_none_no_kawasaki() -> None:
+    assert _ids(_child_fever(None, days=7)) == ["fever-derived"]
+
+
+def test_fever_child_kawasaki_needs_fever() -> None:
+    hits, _ = evaluate(RULESET, [_fact("fever_duration_days", value=7)], patient_age=10)
+    assert hits == []
 
 
 def test_hypoxia_hospitalization() -> None:
@@ -343,8 +415,8 @@ def test_urgency_single_bp_supporting_facts_deduped() -> None:
 
 
 def test_ruleset_version_updated() -> None:
-    assert RULESET.ruleset_version == "0.9.6"
-    assert len(RULESET.rules) == 18
+    assert RULESET.ruleset_version == "0.9.7"
+    assert len(RULESET.rules) == 20
 
 
 def test_patient_age_pseudo_fact() -> None:

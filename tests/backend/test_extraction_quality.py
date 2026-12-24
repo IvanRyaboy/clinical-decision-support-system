@@ -193,6 +193,39 @@ async def test_real_llm_infant_age_in_months():
 
 @pytest.mark.integration_llm
 @_needs_llm
+@pytest.mark.parametrize(
+    ("text", "days"),
+    [
+        ("болеет 5 дней, температура 38.5", 5),
+        ("лихорадит 7 дней", 7),
+        ("болеет неделю, температура 38.5", 7),
+    ],
+)
+async def test_real_llm_fever_duration(text: str, days: int):
+    facts = await _real_facts(text)
+    found = facts.get("fever_duration_days", [])
+    assert found, facts
+    assert float(found[0].value) == days
+    assert found[0].assertion_status == "present"
+    assert found[0].evidence_quote in text
+
+
+@pytest.mark.integration_llm
+@_needs_llm
+@pytest.mark.parametrize(
+    "text",
+    [
+        "температура 38.5, кашель 3 недели",
+        "гипертония 10 лет, температура 38.5",
+    ],
+)
+async def test_real_llm_other_durations_are_not_fever_duration(text: str):
+    facts = await _real_facts(text)
+    assert "fever_duration_days" not in facts, facts
+
+
+@pytest.mark.integration_llm
+@_needs_llm
 async def test_real_llm_dyspnea_is_not_respiratory_rate():
     facts = await _real_facts("одышка")
     assert "dyspnea" in facts, facts

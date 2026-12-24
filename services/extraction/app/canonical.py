@@ -82,6 +82,13 @@ CANONICAL_MAP: dict[str, str] = {
     "желудочно кишечное кровотечение": "gi_bleeding",
     "gi bleeding": "gi_bleeding",
     "язвенная болезнь": "gi_bleeding",
+    # Длительность лихорадки. Длительность кашля не извлекается: «кашель» — это cough.
+    "длительность лихорадки": "fever_duration_days",
+    "длительность температуры": "fever_duration_days",
+    "лихорадит": "fever_duration_days",
+    "температурит": "fever_duration_days",
+    "fever duration": "fever_duration_days",
+    "fever_duration": "fever_duration_days",
     # Демография. Страховка на случай, если модель назовёт entity не «patient_age»:
     # без числового value такой факт на возраст не влияет. «ребёнок» нормализуется в «ребенок».
     "возраст": "patient_age",

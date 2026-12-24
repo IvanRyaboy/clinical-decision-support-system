@@ -9,9 +9,11 @@ from typing import Any
 import pytest
 
 from services.gateway.app.graph import (
+    _age_months_from_birthdate,
     _merge_age,
     build_generate_messages,
     initial_state,
+    node_merge_patient_context,
     route_after_rules,
     rules_with_missing_sources,
     template_generate,
@@ -84,6 +86,43 @@ def test_negated_or_conditional_age_is_ignored(status: str) -> None:
 def test_first_usable_age_wins() -> None:
     other = {"canonical_entity": "cough", "value": "3 дня"}
     assert _merge(None, other, _age_fact(None), _age_fact(7), _age_fact(40)) == (7, "text", False)
+
+
+@pytest.mark.parametrize(
+    ("value", "unit", "months"),
+    [
+        (0.17, "years", 2.04),
+        (0.25, "years", 3.0),
+        (2, "months", 2.0),
+        (2, "years", 24.0),
+        # 20 недель — не новорождённый, хотя в полных годах это тоже 0.
+        (20, "weeks", 4.6),
+        (10, "дней", 0.33),
+    ],
+)
+async def test_text_age_months(value: float, unit: str, months: float) -> None:
+    state = initial_state("p", "текст")
+    state["facts"] = [_age_fact(value, unit=unit)]
+    result = await node_merge_patient_context(state)
+    assert result["patient_age_months"] == pytest.approx(months, abs=0.01)
+
+
+async def test_age_months_follow_fhir_over_text() -> None:
+    state = initial_state("p", "мальчик 2 месяца")
+    state["patient_age"], state["fhir_age_months"] = 10, 120
+    state["facts"] = [_age_fact(0.17, unit="years")]
+    result = await node_merge_patient_context(state)
+    assert (result["patient_age"], result["patient_age_months"]) == (10, 120)
+
+
+async def test_age_months_none_without_age() -> None:
+    result = await node_merge_patient_context(initial_state("p", "текст"))
+    assert result["patient_age_months"] is None
+
+
+@pytest.mark.parametrize("raw", [None, "", "2025", "не дата", "2999-01-01"])
+def test_age_months_bad_birthdate(raw: str | None) -> None:
+    assert _age_months_from_birthdate(raw) is None
 
 
 def test_demographic_only_is_not_clinical_data() -> None:

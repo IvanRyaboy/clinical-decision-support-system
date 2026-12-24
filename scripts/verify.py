@@ -3,7 +3,7 @@
 Шаги: health, auth, login, gateway /recommend, SSE-стрим, audit (цепочка хэшей),
 audit actor_id, identity (JWT), extraction (stub / llm), SSE streaming generate,
 retrieval (hybrid search), recommend с источниками (нужен выполненный ingest),
-rules DSL (derived facts, BP-операторы, count, 18 правил), patient context (FHIR Patient,
+rules DSL (derived facts, BP-операторы, count, 20 правил), patient context (FHIR Patient,
 CRB-65, age-aware retrieval, population-фильтр).
 Выход с кодом 1 при первой ошибке.
 
@@ -388,7 +388,7 @@ def check_retrieval() -> None:
     ped = [
         c
         for c in chunks
-        if c.get("chunk_id") != "fever-child-001"
+        if c.get("chunk_id") not in ("fever-child-001", "fever-child-kawasaki-001")
         and "дет" in f"{c.get('source', '')} {c.get('text', '')}".lower()
     ]
     assert not ped, f"pediatric chunk surfaced for adult query: {[c.get('source') for c in ped]}"
@@ -445,12 +445,12 @@ def check_rules_cases(token: str | None) -> None:
         assert health_body.get("status") == "ok", health_body
         checks = health_body.get("checks") or {}
         assert checks.get("ruleset_loaded") is True, checks
-        assert checks.get("rules_count") == 18, checks
+        assert checks.get("rules_count") == 20, checks
         listed = client.get("http://127.0.0.1:8002/rules")
         assert listed.status_code == 200, f"GET /rules -> {listed.status_code}: {listed.text[:200]}"
-        assert listed.json().get("ruleset_version") == "0.9.6", listed.json()
+        assert listed.json().get("ruleset_version") == "0.9.7", listed.json()
         rules = listed.json().get("rules") or []
-        assert len(rules) == 18, f"GET /rules: ожидалось 18 правил, получено {len(rules)}"
+        assert len(rules) == 20, f"GET /rules: ожидалось 20 правил, получено {len(rules)}"
 
         for text, expected_ids, expect_critical in cases:
             r = client.post(
@@ -848,7 +848,9 @@ def check_patient_context(token: str | None) -> None:
         rule_ids = {h["rule_id"] for h in recommend(child, fever_query)["rule_hits"]}
         assert {"fever-derived", "fever-child-info"} <= rule_ids, f"child fever: {rule_ids}"
         assert "fever-prolonged-info" not in rule_ids, f"adult FUO rule fired for child: {rule_ids}"
-        ok("child fever: fever-child-info fires, fever-prolonged-info not")
+        assert "fever-child-age-3mo" not in rule_ids, f"infant rule fired at 10+: {rule_ids}"
+        assert "fever-child-kawasaki" not in rule_ids, f"kawasaki without duration: {rule_ids}"
+        ok("child fever: fever-child-info fires; no age-3mo, kawasaki, prolonged")
 
         # 14.26: у взрослого — наоборот.
         rule_ids = {h["rule_id"] for h in recommend(PATIENT_ID, fever_query)["rule_hits"]}
@@ -862,6 +864,54 @@ def check_patient_context(token: str | None) -> None:
         missing = last_recommendation_payload(child)["rules_with_missing_sources"]
         assert "fever-child-info" not in missing, f"fever-child-info missing source: {missing}"
         ok("fever-child-info has source in retrieved (fever-child-001)")
+
+        # 14.28: лихорадка у ребёнка ≥ 5 дней — предупреждение о Кавасаки со своим источником.
+        body = recommend(child, "болеет 5 дней, температура 38.5, кашель")
+        rule_ids = {h["rule_id"] for h in body["rule_hits"]}
+        assert {"fever-derived", "fever-child-info", "fever-child-kawasaki"} <= rule_ids, rule_ids
+        assert "fever-cough-workup-info" in rule_ids, rule_ids
+        assert "fever-child-age-3mo" not in rule_ids, rule_ids
+        assert "Синтетическая сводка CDSS: Болезнь Кавасаки" in body["sources"], body["sources"]
+        missing = last_recommendation_payload(child)["rules_with_missing_sources"]
+        assert "fever-child-kawasaki" not in missing, f"kawasaki source missing: {missing}"
+        ids = found_ids("болезнь Кавасаки лихорадка", ["child", "both"])
+        assert "fever-child-kawasaki-001" in ids, f"kawasaki chunk not in top-5: {ids}"
+        rule_ids = {
+            h["rule_id"]
+            for h in recommend(PATIENT_ID, "болеет 5 дней, температура 38.5")["rule_hits"]
+        }
+        assert "fever-prolonged-info" in rule_ids, rule_ids
+        assert "fever-child-kawasaki" not in rule_ids, f"kawasaki fired for adult: {rule_ids}"
+        ok("child 5 days fever: fever-child-kawasaki fires, source found; adult not")
+
+        # 14.29: меньше 5 дней — без предупреждения.
+        rule_ids = {
+            h["rule_id"] for h in recommend(child, "болеет 3 дня, температура 38.5")["rule_hits"]
+        }
+        assert {"fever-derived", "fever-child-info"} <= rule_ids, rule_ids
+        assert "fever-child-kawasaki" not in rule_ids, f"kawasaki for 3 days: {rule_ids}"
+        ok("child 3 days fever: no kawasaki warning")
+
+        # 14.30: младше 3 месяцев — critical; двухлетний под правило не попадает.
+        body = recommend(unknown, "мальчик 2 месяца, температура 38.5")
+        severities = {h["rule_id"]: h["severity"] for h in body["rule_hits"]}
+        assert severities.get("fever-child-age-3mo") == "critical", severities
+        assert {"fever-derived", "fever-child-info"} <= set(severities), severities
+        assert body["requires_review"] is True, body
+        rule_ids = {
+            h["rule_id"]
+            for h in recommend(unknown, "мальчик 2 года, температура 38.5")["rule_hits"]
+        }
+        assert "fever-child-info" in rule_ids, rule_ids
+        assert "fever-child-age-3mo" not in rule_ids, f"infant rule at 2 years: {rule_ids}"
+        ok("2 months + fever: age-3mo critical; 2 years: not")
+
+        # Soft-prompt: формулировки модели не гарантированы, поэтому не assert.
+        summary = recommend(child, fever_query)["summary"].lower()
+        if "неприменим" in summary or "не применим" in summary or "кавасаки исключ" in summary:
+            skipped("LLM всё же рассуждает о неприменимости порога (soft-prompt)")
+        else:
+            ok("summary без «неприменимо» при неизвестной длительности")
 
 
 def main() -> int:

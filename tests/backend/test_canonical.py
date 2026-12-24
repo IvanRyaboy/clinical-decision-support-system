@@ -90,6 +90,20 @@ def test_patient_age_aliases() -> None:
         assert canonicalize(raw) == "patient_age", raw
 
 
+def test_fever_duration_aliases() -> None:
+    for raw in (
+        "длительность лихорадки",
+        "длительность температуры",
+        "лихорадит",
+        "температурит",
+        "fever duration",
+        "fever_duration",
+        "fever_duration_days",
+    ):
+        assert canonicalize(raw) == "fever_duration_days", raw
+    assert canonicalize("кашель") == "cough"
+
+
 def test_fever_and_temperature_stay_distinct() -> None:
     assert canonicalize("лихорадка") != canonicalize("температура")
 

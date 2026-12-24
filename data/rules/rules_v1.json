@@ -1,5 +1,5 @@
 {
-  "ruleset_version": "0.9.6",
+  "ruleset_version": "0.9.7",
   "created_at": "2025-01-01",
   "description": "Синтетический базовый набор правил CDSS для dev/тестов",
   "rules": [
@@ -105,8 +105,22 @@
       "sources": ["Синтетическая сводка CDSS: Лихорадка у взрослых"]
     },
     {
-      "id": "fever-child-info",
+      "id": "fever-child-age-3mo",
       "version": "1.0.0",
+      "severity": "critical",
+      "priority": 3,
+      "when": {
+        "all": [
+          {"fact": "fever_present", "op": "==", "value": true, "assertion_status": "present"},
+          {"fact": "patient_age_months", "op": "<", "value": 3, "assertion_status": "present"}
+        ]
+      },
+      "explanation": "Лихорадка у ребёнка до 3 месяцев — показание к срочной госпитализации и обследованию (сепсис, менингит, инфекция мочевыводящих путей).",
+      "sources": ["Синтетическая сводка CDSS: Лихорадка у детей"]
+    },
+    {
+      "id": "fever-child-info",
+      "version": "2.0.0",
       "severity": "info",
       "priority": 20,
       "when": {
@@ -115,8 +129,23 @@
           {"fact": "patient_age", "op": "<", "value": 18, "assertion_status": "present"}
         ]
       },
-      "explanation": "Лихорадка у ребёнка: у детей до 3 месяцев — показание к срочной госпитализации; у детей 3–36 месяцев при лихорадке ≥ 39.0 °C без очага — ОАМ, посев крови; при лихорадке ≥ 5 дней — исключить болезнь Кавасаки.",
+      "explanation": "Лихорадка у ребёнка: оценить общее состояние и красные флаги (сыпь, ригидность шеи, нарушение сознания, отказ от питья, стридор, цианоз). У детей 3–36 месяцев при лихорадке ≥ 39.0 °C без очага — ОАМ, посев крови.",
       "sources": ["Синтетическая сводка CDSS: Лихорадка у детей"]
+    },
+    {
+      "id": "fever-child-kawasaki",
+      "version": "1.0.0",
+      "severity": "warning",
+      "priority": 18,
+      "when": {
+        "all": [
+          {"fact": "fever_present", "op": "==", "value": true, "assertion_status": "present"},
+          {"fact": "patient_age", "op": "<", "value": 18, "assertion_status": "present"},
+          {"fact": "fever_duration_days", "op": ">=", "value": 5, "assertion_status": "present"}
+        ]
+      },
+      "explanation": "Лихорадка ≥ 5 дней у ребёнка — исключить болезнь Кавасаки (обязательный критерий: ≥ 5 дней + ≥ 4 из 5 критериев: конъюнктивит, изменения слизистой рта, конечностей, сыпь, лимфаденопатия). Требуется ЭхоКГ, консультация кардиоревматолога.",
+      "sources": ["Синтетическая сводка CDSS: Болезнь Кавасаки"]
     },
     {
       "id": "uri-no-antibiotics-warning",
