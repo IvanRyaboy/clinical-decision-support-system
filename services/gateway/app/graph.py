@@ -15,6 +15,7 @@ from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, StateGraph
 
 from services.gateway.app.llm import LLMError, complete_chat, stream_chat
+from services.gateway.app.pii import mask_for_llm
 from shared.schemas import (
     ClinicalFact,
     ExtractionRequest,
@@ -188,7 +189,9 @@ def _merge_events(current: list[str] | None, update: list[str] | None) -> list[s
 
 class RecommendationState(TypedDict):
     patient_id: str
-    input_text: str
+    input_text: str  # оригинал: виден врачу, в облачную LLM не уходит
+    masked_text: str | None  # то, что получил extraction
+    pii_stats: dict | None
     facts: list[dict]
     rule_hits: list[dict]
     derived_facts: list[dict]
@@ -224,6 +227,8 @@ def initial_state(
     return {
         "patient_id": str(patient_id),
         "input_text": text,
+        "masked_text": None,
+        "pii_stats": None,
         "facts": [],
         "rule_hits": [],
         "derived_facts": [],
@@ -322,7 +327,8 @@ async def node_load_patient(state: RecommendationState) -> dict[str, Any]:
 
 
 async def node_extract(state: RecommendationState) -> dict[str, Any]:
-    request = ExtractionRequest(patient_id=state["patient_id"], text=state["input_text"])
+    masked_text, pii_stats = mask_for_llm(state["input_text"])
+    request = ExtractionRequest(patient_id=state["patient_id"], text=masked_text)
     payload = await _post_json(
         f"{settings.extraction_url}/extract",
         request.model_dump(mode="json"),
@@ -330,6 +336,8 @@ async def node_extract(state: RecommendationState) -> dict[str, Any]:
     result = ExtractionResult.model_validate(payload)
     return {
         "facts": [fact.model_dump(mode="json") for fact in result.facts],
+        "masked_text": masked_text,
+        "pii_stats": pii_stats,
         "events": [*state.get("events", []), "extract"],
     }
 

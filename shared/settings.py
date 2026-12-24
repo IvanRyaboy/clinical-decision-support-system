@@ -31,6 +31,8 @@ class Settings(BaseSettings):
     # Threshold для fallback расширения на adult при age=None. RRF range [0.1667..1.0];
     # 0.5 — эмпирический разделитель между релевантным и мусором.
     retrieval_unknown_age_score_threshold: float = 0.5
+    # Маскирование PII в gateway перед extraction (облачная LLM). false — только на синтетике.
+    pii_masking_enabled: bool = True
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 

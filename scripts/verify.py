@@ -4,7 +4,7 @@
 audit actor_id, identity (JWT), extraction (stub / llm), SSE streaming generate,
 retrieval (hybrid search), recommend с источниками (нужен выполненный ingest),
 rules DSL (derived facts, BP-операторы, count, not_exists, 23 правила), patient context (FHIR Patient,
-CRB-65, age-aware retrieval, population-фильтр).
+CRB-65, age-aware retrieval, population-фильтр), PII masking.
 Выход с кодом 1 при первой ошибке.
 
 Запускать из .venv проекта, не из системного Python:
@@ -967,6 +967,55 @@ def check_patient_context(token: str | None) -> None:
             ok("summary без «неприменимо» при неизвестной длительности")
 
 
+def check_pii_masking(token: str | None) -> None:
+    print("=== 15. PII masking ===")
+    unknown = "99999999-9999-9999-9999-999999999999"
+    note = "Иванов Иван Иванович, 1965 г.р., тел. +375 29 123-45-67, кашель 3 дня, температура 38.5"
+    fragments = ["иванов", "+375", "123-45-67", "1965"]
+
+    with httpx.Client(timeout=90.0) as client:
+
+        def recommend(pid: str, text: str) -> tuple[dict, dict]:
+            """Ответ /recommend и payload записанного для него audit-события."""
+            r = client.post(
+                f"{GATEWAY}/recommend",
+                json={"patient_id": pid, "text": text},
+                headers=_auth_headers(token),
+            )
+            assert r.status_code == 200, f"recommend {pid}: {r.status_code}: {r.text[:200]}"
+            events = client.get(f"{AUDIT}/events", params={"limit": 10}).json()
+            payload = next(
+                e["payload"]
+                for e in events
+                if e["action"] == "recommendation_completed" and e["payload"]["patient_id"] == pid
+            )
+            return r.json(), payload
+
+        body, payload = recommend(PATIENT_ID, note)
+        response_text = json.dumps(body, ensure_ascii=False).lower()
+        audit_text = json.dumps(payload, ensure_ascii=False).lower()
+        for fragment in fragments:
+            # facts и summary построены по маскированному тексту.
+            assert fragment not in response_text, f"PII leaked into response: {fragment}"
+        for fragment in fragments[:3]:
+            assert fragment not in audit_text, f"PII leaked into audit: {fragment}"
+        entities = {f.get("canonical_entity") for f in body["facts"]}
+        assert {"cough", "body_temperature"} <= entities, f"extraction broken: {entities}"
+        stats = payload.get("pii_stats") or {}
+        assert stats.get("pii_masked_count") == 3, f"expected 3 PII masked: {stats}"
+        assert set(stats.get("pii_types", {})) == {"PERSON", "PHONE_NUMBER", "DATE_OF_BIRTH"}, stats
+        ok(f"PII masked: 3 items, types={stats['pii_types']}")
+
+        _, payload = recommend(PATIENT_ID, "кашель 3 дня, температура 38.5")
+        assert payload["pii_stats"] == {"pii_masked_count": 0, "pii_types": {}}, payload
+        ok("no PII in clean text: 0 masked")
+
+        _, payload = recommend(unknown, "мальчик 5 лет, температура 38.5")
+        assert payload["pii_stats"]["pii_masked_count"] == 0, payload["pii_stats"]
+        assert payload.get("age_source") == "text", f"'5 лет' must not be masked: {payload}"
+        ok("'мальчик 5 лет': not masked, age extracted")
+
+
 def main() -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
@@ -985,6 +1034,7 @@ def main() -> int:
         check_recommend_with_rag(token)
         check_rules_cases(token)
         check_patient_context(token)
+        check_pii_masking(token)
     except (AssertionError, httpx.HTTPError) as exc:
         print(f"\nFAILED: {type(exc).__name__}: {exc}")
         return 1

@@ -34,6 +34,9 @@ dependencies = [
     # 0.x не ставится рядом с актуальным opentelemetry-api (нужен fastapi): нет opentelemetry._events.
     # Код проверен на 1.107.x (OpenAIChatModel, input_tokens/output_tokens).
     "pydantic-ai>=1.0,<2.0",
+    # Маскирование PII в gateway. spaCy приезжает зависимостью, но модели не скачиваются.
+    "presidio-analyzer>=2.2.354",
+    "presidio-anonymizer>=2.2.354",
 ]
 
 [project.optional-dependencies]

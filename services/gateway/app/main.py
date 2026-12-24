@@ -19,6 +19,7 @@ from services.gateway.app.graph import (
     rules_with_missing_sources,
     unique_sources,
 )
+from services.gateway.app.pii import mask_for_llm
 from shared.clients import make_client
 from shared.logging import RequestLoggingMiddleware, configure_logging
 from shared.schemas import (
@@ -121,6 +122,8 @@ async def emit_audit(patient_id: str, state: dict[str, Any]) -> None:
             "facts_count": len(state.get("facts") or []),
             "hits_count": len(state.get("rule_hits") or []),
             "usage": state.get("usage"),
+            # Только счётчики и типы: ни input_text, ни masked_text в audit не пишутся.
+            "pii_stats": state.get("pii_stats"),
             "expanded_search": state.get("expanded_search", False),
             "population_notes": state.get("population_notes", []),
             "rule_evaluation": {
@@ -175,10 +178,11 @@ async def recommend_legacy(
 ) -> Recommendation:
     """Старая ручная оркестрация extraction → rules, оставлена для сравнения."""
     log.info("recommend_legacy", user_id=user.user_id)
+    masked_text, _ = mask_for_llm(text)
     extract_result = await _call(
         app.state.extraction,
         "/extract",
-        ExtractionRequest(patient_id=patient_id, text=text),
+        ExtractionRequest(patient_id=patient_id, text=masked_text),
         ExtractionResult,
     )
     rule_result = await _call(
