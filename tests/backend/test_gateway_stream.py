@@ -1162,6 +1162,51 @@ async def test_unavailable_rule_source_stays_missing(
     assert payload["rules_with_missing_sources"] == ["pneumonia-antibiotics-info"]
 
 
+_METADATA_KEYS = (
+    "patient_age",
+    "patient_sex",
+    "age_source",
+    "age_conflict",
+    "expanded_search",
+    "pii_stats",
+    "rules_with_missing_sources",
+)
+
+
+async def test_context_metadata_in_recommend_and_done(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(settings, "generate_mode", "template")
+    _set_rule_hits(monkeypatch, "pneumonia-antibiotics-info")
+    _mock_search(monkeypatch, [("a", 0.9), ("b", 0.7)], [("other", 0.9)], birth_date="1980-01-01")
+
+    body = await _recommend(client, "Иванов Иван Иванович, кашель")
+    events = await _read_stream(client)
+
+    age = _age_from_birthdate("1980-01-01")
+    expected = (age, "male", "fhir", False, False)
+    assert tuple(body[key] for key in _METADATA_KEYS[:5]) == expected
+    assert body["pii_stats"] == {"pii_masked_count": 1, "pii_types": {"PERSON": 1}}
+    assert body["rules_with_missing_sources"] == ["pneumonia-antibiotics-info"]
+    done = events[-1][1]
+    assert tuple(done[key] for key in _METADATA_KEYS[:5]) == expected
+    assert done["pii_stats"] == {"pii_masked_count": 0, "pii_types": {}}
+    assert done["rules_with_missing_sources"] == ["pneumonia-antibiotics-info"]
+    assert "Иванов" not in json.dumps({key: body[key] for key in _METADATA_KEYS})
+
+
+async def test_missing_sources_do_not_leak_to_next_request(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """thread_id = patient_id: список прошлого запроса не должен переживать."""
+    monkeypatch.setattr(settings, "generate_mode", "template")
+    _set_rule_hits(monkeypatch, "pneumonia-antibiotics-info")
+    _mock_search(monkeypatch, [("a", 0.9)], [("other", 0.9)], birth_date="1980-01-01")
+    assert (await _recommend(client))["rules_with_missing_sources"]
+    _set_rule_hits(monkeypatch)
+    assert (await _recommend(client))["rules_with_missing_sources"] == []
+
+
 def _set_topic_facts(monkeypatch: pytest.MonkeyPatch, *facts: tuple[str, str, str]) -> None:
     monkeypatch.setattr(
         f"{__name__}.EXTRACT_FACTS",

@@ -16,7 +16,6 @@ from services.gateway.app.graph import (
     graph,
     initial_state,
     route_after_rules,
-    rules_with_missing_sources,
     unique_sources,
 )
 from services.gateway.app.pii import PIIMaskingError, mask_for_llm
@@ -87,6 +86,11 @@ def recommendation_from_state(
         ruleset_version=state.get("ruleset_version"),
         patient_age=state.get("patient_age"),
         patient_sex=state.get("patient_sex"),
+        age_source=state.get("age_source"),
+        age_conflict=bool(state.get("age_conflict", False)),
+        expanded_search=bool(state.get("expanded_search", False)),
+        pii_stats=state.get("pii_stats"),
+        rules_with_missing_sources=list(state.get("rules_with_missing_sources") or []),
     )
 
 
@@ -105,7 +109,7 @@ async def emit_audit(patient_id: str, state: dict[str, Any]) -> None:
             "patient_sex": state.get("patient_sex"),
             "age_source": state.get("age_source"),
             "age_conflict": bool(state.get("age_conflict", False)),
-            "rules_with_missing_sources": rules_with_missing_sources(state),
+            "rules_with_missing_sources": list(state.get("rules_with_missing_sources") or []),
             "events": list(state.get("events") or []),
             "facts_count": len(state.get("facts") or []),
             "hits_count": len(state.get("rule_hits") or []),
@@ -265,7 +269,11 @@ async def recommend_stream(
                     "patient_age": recommendation.patient_age,
                     "patient_sex": recommendation.patient_sex,
                     "guard_triggered": bool(merged.get("guard_triggered")),
-                    "expanded_search": bool(merged.get("expanded_search")),
+                    "age_source": recommendation.age_source,
+                    "age_conflict": recommendation.age_conflict,
+                    "expanded_search": recommendation.expanded_search,
+                    "pii_stats": recommendation.pii_stats,
+                    "rules_with_missing_sources": recommendation.rules_with_missing_sources,
                 },
             )
         except Exception as exc:

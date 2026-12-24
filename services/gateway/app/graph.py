@@ -214,6 +214,8 @@ class RecommendationState(TypedDict):
     # Возраст неизвестен и в retrieved попали взрослые чанки.
     expanded_search: bool
     population_notes: list[str]
+    # Заполняет node_generate: он есть на всех путях графа.
+    rules_with_missing_sources: list[str]
 
 
 def initial_state(
@@ -249,6 +251,7 @@ def initial_state(
         "guard_triggered": False,
         "expanded_search": False,
         "population_notes": [],
+        "rules_with_missing_sources": [],
     }
 
 
@@ -956,6 +959,7 @@ def _generate_result(
         "requires_review": requires_review,
         "usage": usage,
         "guard_triggered": guard_triggered,
+        "rules_with_missing_sources": rules_with_missing_sources(state),
         "events": [*state.get("events", []), "generate"],
     }
 

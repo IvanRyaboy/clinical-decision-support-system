@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 from collections.abc import AsyncIterator, Callable
 from typing import Any
@@ -30,6 +31,9 @@ DEFAULT_GATEWAY_URL = "http://127.0.0.1:8000"
 DEFAULT_IDENTITY_URL = "http://127.0.0.1:8008"
 IDENTITY_BASE_URL = os.environ.get("CLIENT_IDENTITY_URL", DEFAULT_IDENTITY_URL)
 HEALTH_TIMEOUT_SECONDS = 3.0
+PATIENTS_TIMEOUT_SECONDS = 5.0
+
+log = logging.getLogger(__name__)
 
 
 class APIError(Exception):
@@ -212,6 +216,23 @@ class CDSSApi:
                 if not isinstance(data, dict):
                     data = {"value": data}
                 yield {"event": sse.event or "message", "data": data}
+
+    async def list_patients(self) -> list[dict[str, Any]]:
+        """GET /patients ehr_connector. Реестр недоступен — пустой список, UUID вводят вручную."""
+        try:
+            response = await self._client.get(
+                f"{self._url_for_service('ehr_connector')}/patients",
+                timeout=PATIENTS_TIMEOUT_SECONDS,
+            )
+            response.raise_for_status()
+            patients = response.json()["patients"]
+            if not isinstance(patients, list):
+                raise ValueError("patients is not a list")  # noqa: TRY004
+        except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
+            # Только тип ошибки: в ответе реестра — ФИО и даты рождения.
+            log.warning("list_patients failed: %s", type(exc).__name__)
+            return []
+        return [item for item in patients if isinstance(item, dict) and item.get("patient_id")]
 
     async def get_audit_events(self, limit: int = 50) -> list[dict[str, Any]]:
         response = await self._client.get(

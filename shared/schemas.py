@@ -118,9 +118,15 @@ class Recommendation(BaseModel):
     generated_at: datetime
     usage: dict | None = None
     ruleset_version: str | None = None
-    # None — ehr_connector недоступен или не отдал birthDate/gender.
+    # None — возраста нет ни в EHR, ни в тексте; пол берётся только из EHR.
     patient_age: int | None = None
     patient_sex: str | None = None
+    # Метаданные клинического контекста для UI. PII не содержат: только счётчики, типы и rule_id.
+    age_source: Literal["fhir", "text", "none"] | None = None
+    age_conflict: bool = False
+    expanded_search: bool = False
+    pii_stats: dict | None = None  # {"pii_masked_count": N, "pii_types": {тип: N}}
+    rules_with_missing_sources: list[str] = []
 
 
 class AuditEventIn(BaseModel):

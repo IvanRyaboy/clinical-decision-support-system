@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterator
+from datetime import date
 from pathlib import Path
 from unittest.mock import MagicMock
 from uuid import uuid4
@@ -67,6 +69,39 @@ def test_health_reports_registry(client: TestClient) -> None:
     assert body["checks"] == {"patients_loaded": True, "count": 3}
 
 
+def test_patients_list(client: TestClient) -> None:
+    response = client.get("/patients")
+    assert response.status_code == 200
+    patients = response.json()["patients"]
+    assert len(patients) >= 3
+    assert all(p["patient_id"] and isinstance(p["age"], int) for p in patients)
+    adult = next(p for p in patients if p["patient_id"] == ADULT)
+    assert (adult["full_name"], adult["gender"]) == ("Adult Test", "male")
+    assert adult["birth_date"] == "1980-01-01"
+    today = date.today()
+    assert adult["age"] == today.year - 1980
+
+
+def test_patients_list_excludes_default(client: TestClient) -> None:
+    patients = client.get("/patients").json()["patients"]
+    assert len(patients) == 3
+    assert "Unknown Patient" not in [p["full_name"] for p in patients]
+
+
+@pytest.mark.parametrize("birth_date", [None, "", "1980", "n/a", "2999-01-01"])
+def test_patients_list_bad_birth_date_gives_no_age(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, birth_date: str | None
+) -> None:
+    record = {"birth_date": birth_date, "gender": "male", "family_name": "", "given_name": ""}
+    path = tmp_path / "patients.json"
+    path.write_text(json.dumps({"patients": {ADULT: record}}), encoding="utf-8")
+    monkeypatch.setattr(settings, "patients_path", str(path))
+    with TestClient(ehr.app) as client:
+        (patient,) = client.get("/patients").json()["patients"]
+    assert patient["age"] is None
+    assert patient["full_name"] == ADULT
+
+
 @pytest.mark.parametrize("content", ["{not json", "[]", "{}"])
 def test_broken_registry_degrades_to_default(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, content: str
@@ -81,3 +116,4 @@ def test_broken_registry_degrades_to_default(
         body = _get(client, ADULT)
         assert body["gender"] == "unknown"
         assert body.get("birthDate") is None
+        assert client.get("/patients").json() == {"patients": []}

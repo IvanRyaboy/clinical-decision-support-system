@@ -283,12 +283,15 @@ async def test_audit_gets_counters_only(sent_posts: list[tuple[str, str]]) -> No
             headers=auth_headers(),
         )
     assert response.status_code == 200
-    assert "pii_stats" not in response.json()
-    audit = next(body for url, body in sent_posts if url.endswith("/event"))
-    assert json.loads(audit)["payload"]["pii_stats"] == {
+    counters = {
         "pii_masked_count": 3,
         "pii_types": {"PERSON": 1, "DATE_OF_BIRTH": 1, "PHONE_NUMBER": 1},
     }
+    # С фазы 11d счётчики есть и в ответе (badge в клиенте) — но только они.
+    assert response.json()["pii_stats"] == counters
+    assert not any(fragment in response.text for fragment in PII_FRAGMENTS)
+    audit = next(body for url, body in sent_posts if url.endswith("/event"))
+    assert json.loads(audit)["payload"]["pii_stats"] == counters
     for url, body in sent_posts:
         assert not any(fragment in body for fragment in PII_FRAGMENTS), url
 

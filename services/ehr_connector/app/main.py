@@ -1,6 +1,7 @@
 import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -69,6 +70,35 @@ async def health() -> HealthStatus:
         status="ok" if loaded else "degraded",
         checks={"patients_loaded": loaded, "count": len(app.state.patients)},
     )
+
+
+def _age_years(birth_date: str | None) -> int | None:
+    """Полных лет на сегодня; None для пустой, некорректной или будущей даты."""
+    try:
+        born = date.fromisoformat(birth_date)
+    except (TypeError, ValueError):
+        return None
+    today = date.today()
+    age = today.year - born.year - ((today.month, today.day) < (born.month, born.day))
+    return age if age >= 0 else None
+
+
+@app.get("/patients")
+async def list_patients() -> dict[str, list[dict[str, Any]]]:
+    """Пациенты реестра для выбора в клиенте. default сюда не входит: он для неизвестных id."""
+    result = []
+    for patient_id, record in app.state.patients.items():
+        full_name = f"{record.get('family_name', '')} {record.get('given_name', '')}".strip()
+        result.append(
+            {
+                "patient_id": patient_id,
+                "full_name": full_name or patient_id,
+                "birth_date": record.get("birth_date"),
+                "gender": record.get("gender"),
+                "age": _age_years(record.get("birth_date")),
+            }
+        )
+    return {"patients": result}
 
 
 @app.get("/patient/{patient_id}")

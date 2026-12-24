@@ -24,6 +24,9 @@ def qt_app() -> QApplication:
 
 
 class _BrokenApi:
+    async def list_patients(self) -> list[dict]:
+        return [{"patient_id": "00000000-0000-0000-0000-000000000001", "full_name": "Adult Test"}]
+
     async def recommend(self, patient_id: str, text: str):
         raise APIError(503, "PII masking failed.")
 
@@ -35,6 +38,7 @@ class _BrokenApi:
 @pytest.mark.parametrize("run", ["_run_recommend", "_run_stream"])
 async def test_panel_shows_readable_503(qt_app: QApplication, run: str) -> None:
     panel = RecommendPanel(_BrokenApi())
+    await panel._load_task
     panel.text_edit.setPlainText("Иванов Иван, кашель")
     await getattr(panel, run)()
     shown = panel.summary_edit.toPlainText()

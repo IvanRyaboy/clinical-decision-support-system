@@ -967,6 +967,47 @@ def check_patient_context(token: str | None) -> None:
         else:
             ok("summary без «неприменимо» при неизвестной длительности")
 
+        # 14.36: реестр для выбора пациента в клиенте.
+        r = client.get(f"{EHR}/patients")
+        assert r.status_code == 200, f"/patients -> {r.status_code}: {r.text[:200]}"
+        patients = r.json().get("patients", [])
+        assert len(patients) >= 3, f"expected >=3 patients: {patients}"
+        assert all("patient_id" in p and isinstance(p.get("age"), int) for p in patients), patients
+        ok(f"/patients returns {len(patients)} registered patients")
+
+        # 14.37: Recommendation содержит метаданные клинического контекста.
+        body = recommend(child, "температура 38.5, кашель")
+        for key in ("age_conflict", "expanded_search", "pii_stats", "rules_with_missing_sources"):
+            assert key in body, f"Recommendation missing {key}: {sorted(body)}"
+        assert body.get("age_source") == "fhir", body.get("age_source")
+        assert body["patient_age"] < 18, body["patient_age"]
+        assert body["pii_stats"] == {"pii_masked_count": 0, "pii_types": {}}, body["pii_stats"]
+        ok(f"Recommendation metadata: age_source=fhir, age={body['patient_age']}")
+
+        # 14.38: те же метаданные в SSE done.
+        with client.stream(
+            "POST",
+            f"{GATEWAY}/recommend/stream",
+            json={"patient_id": child, "text": "кашель"},
+            headers=_auth_headers(token),
+        ) as r:
+            assert r.status_code == 200, f"stream -> {r.status_code}"
+            events = _parse_sse_events(list(r.iter_lines()))
+        done = next((data for name, data in events if name == "done"), None)
+        assert done is not None, f"no done event: {events}"
+        for key in (
+            "patient_age",
+            "patient_sex",
+            "age_source",
+            "age_conflict",
+            "expanded_search",
+            "pii_stats",
+            "rules_with_missing_sources",
+        ):
+            assert key in done, f"done missing {key}: {sorted(done)}"
+        assert done["age_source"] == "fhir", done["age_source"]
+        ok("stream done contains metadata")
+
 
 def check_pii_masking(token: str | None) -> None:
     print("=== 15. PII masking ===")
