@@ -13,6 +13,7 @@ from services.extraction.app.agent import SYSTEM_PROMPT, FactList, LLMError, ext
 from services.extraction.app.main import app
 from shared.schemas import ClinicalFact, ExtractionResult
 from shared.settings import settings
+from tests.conftest import auth_headers
 
 pytestmark = pytest.mark.usefixtures("no_real_llm")
 
@@ -26,7 +27,9 @@ def _test_agent(**model_kwargs: Any) -> Agent[None, FactList]:
 
 @pytest.fixture
 async def client():
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test", headers=auth_headers()
+    ) as c:
         yield c
 
 

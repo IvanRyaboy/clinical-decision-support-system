@@ -1,9 +1,17 @@
-from fastapi import FastAPI, HTTPException
+import structlog
+from fastapi import Depends, FastAPI, HTTPException
 
 from services.extraction.app.agent import LLMError, extract_facts
 from services.extraction.app.canonical import apply_canonicalization
+from shared.auth_dep import get_current_user
 from shared.logging import RequestLoggingMiddleware, configure_logging
-from shared.schemas import ClinicalFact, ExtractionRequest, ExtractionResult, HealthStatus
+from shared.schemas import (
+    ClinicalFact,
+    CurrentUser,
+    ExtractionRequest,
+    ExtractionResult,
+    HealthStatus,
+)
 from shared.settings import settings
 
 SERVICE = "extraction"
@@ -11,6 +19,7 @@ SERVICE = "extraction"
 configure_logging(SERVICE)
 app = FastAPI(title="cdss-extraction")
 app.add_middleware(RequestLoggingMiddleware, service=SERVICE)
+log = structlog.get_logger()
 
 
 @app.get("/health", response_model=HealthStatus)
@@ -47,7 +56,11 @@ def _stub_result() -> ExtractionResult:
 
 
 @app.post("/extract", response_model=ExtractionResult)
-async def extract(body: ExtractionRequest) -> ExtractionResult:
+async def extract(
+    body: ExtractionRequest,
+    user: CurrentUser = Depends(get_current_user),  # noqa: B008 — FastAPI Depends
+) -> ExtractionResult:
+    log.info("extract", user_id=user.user_id)
     if settings.extraction_mode == "stub":
         result = _stub_result()
         result.facts = apply_canonicalization(result.facts)

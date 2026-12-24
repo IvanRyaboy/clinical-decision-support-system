@@ -223,7 +223,10 @@ async def test_gateway_forwards_authorization_to_ehr(
     # Токен не должен оставаться в checkpointer (он живёт дольше запроса).
     saver = graph.checkpointer
     dump = repr((saver.storage, saver.writes, saver.blobs))
-    assert PATIENT_ID in dump
+    if path == "/recommend":
+        request_id = str(response.json().get("request_id") or "")
+        assert request_id, response.json()
+        assert request_id in dump
     assert headers["Authorization"].removeprefix("Bearer ") not in dump
 
 
@@ -232,3 +235,70 @@ async def test_health_stays_open() -> None:
     async with AsyncClient(transport=transport, base_url="http://test") as client:
         response = await client.get("/health")
     assert response.status_code == 200
+
+
+@pytest.mark.parametrize("path", ["/recommend", "/recommend/stream"])
+async def test_gateway_forwards_authorization_to_extraction(
+    mock_upstreams: None, monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    mocked_post = httpx.AsyncClient.post
+    seen: list[dict[str, str] | None] = []
+
+    async def spy_extract(self: httpx.AsyncClient, url: Any, *args: Any, **kwargs: Any):
+        if "/extract" in str(url) and not isinstance(
+            getattr(self, "_transport", None), ASGITransport
+        ):
+            seen.append(kwargs.get("headers"))
+        return await mocked_post(self, url, *args, **kwargs)
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", spy_extract)
+    headers = auth_headers()
+    transport = ASGITransport(app=gateway_app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.post(
+            path, json={"patient_id": PATIENT_ID, "text": "кашель"}, headers=headers
+        )
+    assert response.status_code == 200
+    assert seen == [headers]
+
+
+async def test_recommend_events_no_accumulation(
+    mock_upstreams: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Повторный /recommend того же пациента не склеивает events прошлого прогона."""
+    mocked_post = httpx.AsyncClient.post
+    audit_payloads: list[dict[str, Any]] = []
+
+    async def spy_audit(self: httpx.AsyncClient, url: Any, *args: Any, **kwargs: Any):
+        if str(url).endswith("/event") and not isinstance(
+            getattr(self, "_transport", None), ASGITransport
+        ):
+            audit_payloads.append(kwargs["json"])
+        return await mocked_post(self, url, *args, **kwargs)
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", spy_audit)
+    headers = auth_headers()
+    transport = ASGITransport(app=gateway_app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        first = await client.post(
+            "/recommend",
+            json={"patient_id": PATIENT_ID, "text": "кашель"},
+            headers=headers,
+        )
+        second = await client.post(
+            "/recommend",
+            json={"patient_id": PATIENT_ID, "text": "температура 38.5"},
+            headers=headers,
+        )
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert first.json()["request_id"] != second.json()["request_id"]
+    assert len(audit_payloads) == 2
+    events_a = list((audit_payloads[0].get("payload") or {}).get("events") or [])
+    events_b = list((audit_payloads[1].get("payload") or {}).get("events") or [])
+    assert events_a
+    assert events_b
+    assert events_b.count("extract") == 1
+    assert len(events_b) == len(events_a)
+    assert audit_payloads[1]["payload"]["request_id"] == second.json()["request_id"]
+    assert audit_payloads[0]["actor_id"] == "user-1"

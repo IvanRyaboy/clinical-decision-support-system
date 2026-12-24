@@ -57,13 +57,21 @@ async def pii_masking_blocked(request: Request, exc: PIIMaskingError) -> JSONRes
     return JSONResponse(status_code=503, content={"detail": PII_BLOCKED_DETAIL})
 
 
-def _thread_config(patient_id: str | UUID, *, emit_tokens: bool = False) -> dict[str, Any]:
-    return {"configurable": {"thread_id": str(patient_id), "emit_tokens": emit_tokens}}
+def _thread_config(thread_id: str, *, emit_tokens: bool = False) -> dict[str, Any]:
+    return {"configurable": {"thread_id": str(thread_id), "emit_tokens": emit_tokens}}
 
 
-def _masked_state(body: RecommendationRequest, user: CurrentUser) -> RecommendationState:
+def _masked_state(
+    body: RecommendationRequest, user: CurrentUser, request_id: str
+) -> RecommendationState:
     """Начальный state с уже замаскированным текстом; PIIMaskingError — до запуска графа."""
-    state = initial_state(body.patient_id, body.text, actor_id=user.user_id, actor_email=user.email)
+    state = initial_state(
+        body.patient_id,
+        body.text,
+        actor_id=user.user_id,
+        actor_email=user.email,
+        request_id=request_id,
+    )
     state["masked_text"], state["pii_stats"] = mask_for_llm(body.text)
     return state
 
@@ -95,7 +103,9 @@ def recommendation_from_state(
     )
 
 
-async def emit_audit(patient_id: str, state: dict[str, Any]) -> None:
+async def emit_audit(
+    patient_id: str, state: dict[str, Any], authorization: str | None = None
+) -> None:
     """Пишет recommendation_completed; сбой audit не должен ломать ответ клиенту."""
     actor_id = str(state.get("actor_id") or "anonymous")
     actor_email = str(state.get("actor_email") or "")
@@ -105,6 +115,7 @@ async def emit_audit(patient_id: str, state: dict[str, Any]) -> None:
         action="recommendation_completed",
         payload={
             "patient_id": patient_id,
+            "request_id": state.get("request_id"),
             "email": actor_email,
             "patient_age": state.get("patient_age"),
             "patient_sex": state.get("patient_sex"),
@@ -133,11 +144,13 @@ async def emit_audit(patient_id: str, state: dict[str, Any]) -> None:
             },
         },
     )
+    headers = {"Authorization": authorization} if authorization else {}
     try:
         async with httpx.AsyncClient(timeout=10.0) as client:
             response = await client.post(
                 f"{settings.audit_url}/event",
                 json=event.model_dump(mode="json"),
+                headers=headers,
             )
             response.raise_for_status()
     except Exception:
@@ -170,17 +183,19 @@ async def recommend(
 ) -> Recommendation:
     user, authorization = auth
     log.info("recommend", user_id=user.user_id)
-    state_in = _masked_state(body, user)
-    config = _thread_config(body.patient_id)
+    request_id = uuid4()
+    state_in = _masked_state(body, user, str(request_id))
+    config = _thread_config(str(request_id))
     context = GraphContext(authorization=authorization)
     try:
         final_state = await graph.ainvoke(state_in, config=config, context=context)
     except (httpx.HTTPError, ValueError) as exc:
         raise HTTPException(502, f"Recommendation graph failed: {exc!r}") from exc
-    recommendation = recommendation_from_state(final_state)
+    recommendation = recommendation_from_state(final_state, request_id=request_id)
     final_state["actor_id"] = user.user_id
     final_state["actor_email"] = user.email
-    await emit_audit(str(body.patient_id), final_state)
+    final_state["request_id"] = str(request_id)
+    await emit_audit(str(body.patient_id), final_state, authorization=authorization)
     return recommendation
 
 
@@ -196,11 +211,11 @@ async def recommend_stream(
     actor_id = user.user_id
     actor_email = user.email
     # До EventSourceResponse: после начала стрима статус 503 вернуть уже нельзя.
-    state_in = _masked_state(body, user)
+    request_id = uuid4()
+    state_in = _masked_state(body, user, str(request_id))
 
     async def event_stream() -> AsyncIterator[dict[str, str]]:
-        request_id = uuid4()
-        config = _thread_config(patient_id, emit_tokens=True)
+        config = _thread_config(str(request_id), emit_tokens=True)
         merged: dict[str, Any] = dict(state_in)
         generate_step_sent = False
         rules_step_sent = False
@@ -262,9 +277,10 @@ async def recommend_stream(
             merged["usage"] = usage
             merged["actor_id"] = actor_id
             merged["actor_email"] = actor_email
+            merged["request_id"] = str(request_id)
 
             recommendation = recommendation_from_state(merged, request_id=request_id)
-            await emit_audit(str(patient_id), merged)
+            await emit_audit(str(patient_id), merged, authorization=authorization)
             yield _sse(
                 "done",
                 {

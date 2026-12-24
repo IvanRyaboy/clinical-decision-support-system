@@ -69,8 +69,8 @@ docker compose run --rm gateway alembic upgrade head
   `usage` ответа `/extract`.
 - Известные ограничения: ответы модели недетерминированы (`temperature=0` снижает, но не
   исключает разброс); при пустом тексте фактов нет и модель не вызывается (это корректно);
-  текст пациента уходит во внешнее облако. Gateway маскирует в нём PII (см. «PII masking»),
-  прямой вызов `POST /extract` — нет.
+  текст пациента уходит во внешнее облако. Gateway маскирует в нём PII (см. «PII masking»).
+  Прямой вызов `POST /extract` требует Bearer JWT и PII не маскирует.
 
 ## PII masking (фаза 11a)
 
@@ -907,18 +907,24 @@ Invoke-RestMethod -Method Post http://127.0.0.1:8003/search -ContentType 'applic
 
 ## Authentication (phase 6b)
 
-`POST /recommend`, `POST /recommend/stream`, `GET /patients` и `GET /patient/{patient_id}` требуют
-JWT. `GET /health` открыт — его используют мониторинг и `scripts/verify.py`.
+`POST /recommend`, `POST /recommend/stream`, `GET /patients`, `GET /patient/{patient_id}`,
+`GET /events`, `POST /event` и `POST /extract` требуют JWT. `GET /health` открыт у всех сервисов —
+его используют мониторинг и `scripts/verify.py`.
 
 | Переменная | По умолчанию | Назначение |
 |---|---|---|
-| `AUTH_REQUIRED` | `true` | `true` — без валидного Bearer gateway отвечает 401; `false` — локальная отладка без логина, actor=`anonymous` |
-| `JWT_SECRET` | `dev-secret` / значение из `.env` | общий секрет identity, gateway и ehr_connector |
+| `AUTH_REQUIRED` | `true` | `true` — без валидного Bearer сервис отвечает 401; `false` — локальная отладка без логина, actor=`anonymous` |
+| `JWT_SECRET` | `dev-secret` / значение из `.env` | общий секрет identity, gateway, ehr_connector, audit и extraction |
 | `ALLOW_REGISTRATION` | `false` (в `.env.example` — `true`) | `false` — `POST /auth/register` отвечает 403 |
 
 - Identity выдаёт JWT HS256: claims `sub` (user_id), `email`, `iat`, `exp` (24 часа). Секрет — `JWT_SECRET`.
-- Gateway и ehr_connector проверяют подпись **локально** (`shared/auth_dep.py`) и не ходят в identity на каждый запрос. Так запрос не зависит от доступности identity.
-- В audit событие `recommendation_completed` пишет `actor_id` = `user_id` из токена и `email` в payload.
+- Gateway, ehr_connector, audit и extraction проверяют подпись **локально** (`shared/auth_dep.py`) и не ходят в identity на каждый запрос. Так запрос не зависит от доступности identity.
+- `POST /auth/register` закрыт (`ALLOW_REGISTRATION`, default false). Пользователи через CLI `services/identity/scripts/create_user.py`.
+- `GET /events` (audit `:8006`) требует Bearer JWT. Фильтрация по `actor_id`: врач видит только свои events (в single-user десктопе — все свои; в clinic-mode фильтр по роли отложен до 11b OPA).
+- `POST /event` (audit `:8006`) требует Bearer JWT (gateway пробрасывает `Authorization`).
+- `POST /extract` (extraction `:8001`) требует Bearer JWT. Gateway пробрасывает `Authorization` через runtime context (как в `node_load_patient`).
+- В audit событие `recommendation_completed` пишет `actor_id` = `user_id` из токена, `email` и `request_id` в payload.
+- Каждый `/recommend` и `/recommend/stream` получает свой `thread_id=uuid4()`: граф stateless, events одного запроса не склеиваются со следующим.
 - Клиент при старте показывает экран входа. Токен хранится в системном keyring (`cdss` / `jwt`); если keyring недоступен — только в памяти процесса. Все вызовы `recommend` / stream / audit отправляют `Authorization`. Ответ 401 сбрасывает сессию и возвращает к логину.
 - Ручная проверка:
 
@@ -969,12 +975,21 @@ curl -s -o /dev/null -w "%{http_code}\n" -X POST http://127.0.0.1:8000/recommend
   запроса и передаёт его в `node_load_patient` через runtime context LangGraph, а не через state:
   state сохраняется в checkpointer.
 
+### Ограничения фазы 11d-fix-3
+
+- Фильтр audit по `actor_id` — простой (`WHERE actor_id = user_id`). Роли (doctor видит всех
+  пациентов в клинике, nurse — ограниченно) отложены до 11b OPA.
+- Token revocation: удалённый пользователь имеет до 24h окно (expiry JWT). Отложено до 11b
+  (blacklist/Redis).
+- Checkpointer: `thread_id=uuid4()` на каждый запрос. Многоходовых бесед (multi-turn) нет — CDSS
+  stateless. Если понадобится диалог с пациентом — отдельная фаза (`thread_id=patient_id` + явный
+  reset events). MemorySaver хранит прошлые треды до перезапуска процесса gateway.
+- Прямой `POST /extract` с валидным JWT по-прежнему не маскирует PII: маскирование стоит в gateway.
+
 Что **не** закрыто — исправить до работы с реальными данными:
 
-- `GET /events` сервиса audit (`:8006`) открыт без токена и отдаёт `patient_id`, email врача,
-  возраст и пол пациента; `POST /event` принимает события от кого угодно.
-- `POST /extract` (`:8001`) открыт: текст уходит в LLM без PII masking (оно стоит в gateway) за
-  счёт вашего ключа. Остальные внутренние сервисы и qdrant тоже без аутентификации.
+- Остальные внутренние сервисы (`rules`, `retrieval`, `terminology`, `policy`) и qdrant без
+  аутентификации.
 - Все порты опубликованы на `0.0.0.0`. Клиенту по сети нужны gateway, identity, ehr_connector
   (список пациентов) и audit (вкладка «Аудит»); остальное наружу публиковать не нужно (индикаторы
   их `/health` в клиенте станут серыми).
@@ -1077,6 +1092,10 @@ docker compose run --rm gateway pytest tests/backend/ -m integration_llm -v
 После `git pull` на другой машине выполните `docker compose up -d`, а не `restart`: новые команды
 (например, `--reload-dir`) и переменные из `.env` применяются только при пересоздании контейнера.
 
+- `docker compose restart identity` **не** применяет новый `.env`. После правок `.env` —
+  `docker compose up -d identity` (пересоздание контейнера).
+- После `git pull` — `docker compose up -d`, не `restart`.
+
 ### Сбои verify.py
 
 - `502` от `/recommend` — обычно таймаут DeepSeek (`LLM_TIMEOUT_SECONDS`, 30 с). Сбой временный,
@@ -1157,6 +1176,8 @@ Docker Desktop на Windows пробрасывает порты только н�
   по `services/` и `shared/`, `scripts/cleanup_test_users.py`.
 - v0.10.6 — регистрация закрыта по умолчанию (`ALLOW_REGISTRATION`), CLI `create_user.py`,
   `GET /patient/{id}` только с Bearer JWT, `--prefix` / `--domain` в очистке пользователей.
+- v0.10.7 — фаза 11d-fix-3: Bearer JWT на audit `/events` и `/event` (фильтр по `actor_id`),
+  на extraction `/extract`; `thread_id=uuid4()` на каждый запрос рекомендации.
 
 ## Структура проекта
 

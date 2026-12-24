@@ -21,6 +21,14 @@ NOTE = "Иванов Иван Иванович, 1965 г.р., тел. +375 29 123
 PII_FRAGMENTS = ("Иванов", "1965", "+375", "123-45-67")
 
 
+class _Runtime:
+    context = None
+
+
+def _runtime() -> _Runtime:
+    return _Runtime()
+
+
 @pytest.mark.parametrize(
     "name",
     [
@@ -233,13 +241,19 @@ def test_masking_enabled_by_default() -> None:
 async def test_node_extract_sends_masked_text(monkeypatch: pytest.MonkeyPatch) -> None:
     sent: list[dict[str, Any]] = []
 
-    async def fake_post(url: str, payload: dict[str, Any], timeout: float = 30.0):
+    async def fake_post(
+        url: str,
+        payload: dict[str, Any],
+        timeout: float = 30.0,
+        headers: dict[str, str] | None = None,
+    ):
+        del url, timeout, headers
         sent.append(payload)
         return {"request_id": str(uuid4()), "facts": [], "model": "stub-extraction"}
 
     monkeypatch.setattr("services.gateway.app.graph._post_json", fake_post)
     state = initial_state("00000000-0000-0000-0000-000000000001", NOTE)
-    update = await node_extract(state)
+    update = await node_extract(state, _runtime())
     assert sent[0]["text"] == update["masked_text"]
     assert not any(fragment in sent[0]["text"] for fragment in PII_FRAGMENTS)
     assert update["pii_stats"]["pii_masked_count"] == 3

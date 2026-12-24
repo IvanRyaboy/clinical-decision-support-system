@@ -99,6 +99,46 @@ async def test_list_patients_401_triggers_unauthorized() -> None:
     assert called == [1]
 
 
+async def test_get_audit_events_sends_auth() -> None:
+    seen: dict[str, str] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["authorization"] = request.headers.get("Authorization", "")
+        seen["path"] = request.url.path
+        return httpx.Response(200, json=[{"id": 1, "actor_id": "user-1"}])
+
+    api = CDSSApi()
+    await api.close()
+    _install_mock(api, handler)
+    api.set_token("abc")
+    try:
+        events = await api.get_audit_events(50)
+    finally:
+        await api.close()
+    assert events == [{"id": 1, "actor_id": "user-1"}]
+    assert seen["path"] == "/events"
+    assert seen["authorization"] == "Bearer abc"
+
+
+async def test_get_audit_events_401() -> None:
+    called = {"n": 0}
+
+    def on_unauthorized() -> None:
+        called["n"] += 1
+
+    api = CDSSApi()
+    await api.close()
+    _install_mock(api, lambda _: httpx.Response(401, json={"detail": "Invalid token"}))
+    api.set_token("expired")
+    api.set_on_unauthorized(on_unauthorized)
+    try:
+        with pytest.raises(UnauthorizedError):
+            await api.get_audit_events()
+    finally:
+        await api.close()
+    assert called["n"] == 1
+
+
 async def test_health_all_does_not_send_token() -> None:
     headers_seen: list[str] = []
 

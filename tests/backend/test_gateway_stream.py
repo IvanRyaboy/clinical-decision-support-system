@@ -28,6 +28,9 @@ from services.gateway.app.main import app as gateway_app
 from shared.settings import settings
 from tests.conftest import auth_headers
 
+# thread_id теперь uuid4 на запрос: снимок берём по request_id последнего вызова.
+_LAST_REQUEST_ID = ""
+
 EXTRACT_FACTS = [
     {
         "entity": "кашель",
@@ -209,7 +212,11 @@ async def _read_stream(client: AsyncClient) -> list[tuple[str, dict[str, Any]]]:
         assert response.status_code == 200
         async for line in response.aiter_lines():
             lines.append(line)
-    return _parse_sse(lines)
+    events = _parse_sse(lines)
+    global _LAST_REQUEST_ID
+    if events and events[-1][0] == "done":
+        _LAST_REQUEST_ID = str(events[-1][1].get("request_id") or "")
+    return events
 
 
 def _assert_stream_contract(events: list[tuple[str, dict[str, Any]]]) -> None:
@@ -290,7 +297,10 @@ async def _recommend(client: AsyncClient, text: str = "кашель") -> dict[st
         headers=auth_headers(),
     )
     assert response.status_code == 200
-    return response.json()
+    body = response.json()
+    global _LAST_REQUEST_ID
+    _LAST_REQUEST_ID = str(body.get("request_id") or "")
+    return body
 
 
 @pytest.mark.parametrize(
@@ -539,9 +549,8 @@ async def test_stream_template_event_order(
     assert done["patient_age"] == _age_from_birthdate("1980-01-01")
     assert done["patient_sex"] == "male"
 
-    snapshot = await graph.aget_state(
-        {"configurable": {"thread_id": "00000000-0000-0000-0000-000000000001"}}
-    )
+    snapshot = await graph.aget_state({"configurable": {"thread_id": done["request_id"]}})
+    assert snapshot.values["request_id"] == done["request_id"]
     assert len(snapshot.values["retrieved"]) == len(RETRIEVED_CHUNKS)
     assert snapshot.values["derived_facts"]
     assert snapshot.values["derived_facts"][0]["canonical_entity"] == "fever_present"
@@ -690,7 +699,7 @@ async def test_recommend_guard_replaces_hallucinated_score(
 async def test_guard_flag_does_not_leak_to_next_request(
     client: AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """thread_id = patient_id: флаг прошлого запроса не должен переживать в checkpointer."""
+    """Новый thread_id на запрос: флаг прошлого прогона не должен переживать."""
     _fake_llm(monkeypatch, HALLUCINATED)
     assert (await _read_stream(client))[-1][1]["guard_triggered"] is True
     monkeypatch.setattr(settings, "generate_mode", "template")
@@ -748,7 +757,8 @@ def _mock_search(
 
 
 async def _snapshot() -> dict[str, Any]:
-    config = {"configurable": {"thread_id": "00000000-0000-0000-0000-000000000001"}}
+    assert _LAST_REQUEST_ID, "нет request_id: сначала вызовите /recommend или stream"
+    config = {"configurable": {"thread_id": _LAST_REQUEST_ID}}
     return (await graph.aget_state(config)).values
 
 
@@ -1050,7 +1060,7 @@ async def test_merged_age_reaches_rules_retrieval_and_audit(
 async def test_age_state_does_not_leak_to_next_request(
     client: AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """thread_id = patient_id: возраст из текста прошлого запроса не должен переживать."""
+    """Новый thread_id на запрос: возраст из текста прошлого прогона не должен переживать."""
     monkeypatch.setattr(settings, "generate_mode", "template")
     _set_patient(monkeypatch, _FakeResponse({"resourceType": "Patient"}))
     without_age = list(EXTRACT_FACTS)
@@ -1198,7 +1208,7 @@ async def test_context_metadata_in_recommend_and_done(
 async def test_missing_sources_do_not_leak_to_next_request(
     client: AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """thread_id = patient_id: список прошлого запроса не должен переживать."""
+    """Новый thread_id на запрос: список прошлого прогона не должен переживать."""
     monkeypatch.setattr(settings, "generate_mode", "template")
     _set_rule_hits(monkeypatch, "pneumonia-antibiotics-info")
     _mock_search(monkeypatch, [("a", 0.9)], [("other", 0.9)], birth_date="1980-01-01")
@@ -1404,3 +1414,29 @@ async def test_recommend_paracetamol_liver_real_llm(token: str) -> None:
         f"facts={response.json().get('facts')} hits={hits}"
     )
     assert match.get("severity") == "critical"
+
+
+async def test_events_do_not_accumulate_for_same_patient(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Два прогона одного patient_id: events второго запроса не содержат шаги первого."""
+    monkeypatch.setattr(settings, "generate_mode", "template")
+    sent = _spy_posts(monkeypatch)
+
+    first = await _recommend(client, "кашель 3 дня")
+    first_events = list((sent["event"].get("payload") or {}).get("events") or [])
+    first_request_id = first["request_id"]
+
+    second = await _recommend(client, "температура 38.5")
+    second_payload = sent["event"].get("payload") or {}
+    second_events = list(second_payload.get("events") or [])
+
+    assert first_request_id != second["request_id"]
+    assert second_payload.get("request_id") == second["request_id"]
+    assert first_events
+    assert second_events
+    assert second_events.count("extract") == 1
+    assert len(second_events) == len(first_events)
+    snapshot = await _snapshot()
+    assert snapshot["events"] == second_events
+    assert snapshot["request_id"] == second["request_id"]

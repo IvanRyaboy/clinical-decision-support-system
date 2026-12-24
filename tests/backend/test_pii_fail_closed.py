@@ -15,6 +15,14 @@ NOTE = "Иванов И.И., кашель"
 PATIENT = "00000000-0000-0000-0000-000000000001"
 
 
+class _Runtime:
+    context = None
+
+
+def _runtime() -> _Runtime:
+    return _Runtime()
+
+
 @pytest.fixture
 def broken_engine(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
     """Presidio падает с сообщением, цитирующим заметку; возвращает подменённый лог."""
@@ -65,13 +73,19 @@ async def test_node_extract_does_not_call_extraction(
 ) -> None:
     sent: list[Any] = []
 
-    async def fake_post(url: str, payload: dict[str, Any], timeout: float = 30.0):
+    async def fake_post(
+        url: str,
+        payload: dict[str, Any],
+        timeout: float = 30.0,
+        headers: dict[str, str] | None = None,
+    ):
+        del url, timeout, headers
         sent.append(payload)
         return {}
 
     monkeypatch.setattr("services.gateway.app.graph._post_json", fake_post)
     with pytest.raises(pii.PIIMaskingError):
-        await node_extract(initial_state(PATIENT, NOTE))
+        await node_extract(initial_state(PATIENT, NOTE), _runtime())
     assert sent == []
 
 
@@ -81,7 +95,13 @@ async def test_node_extract_uses_premasked_text(
     """SSE-эндпоинт уже замаскировал текст: узел не маскирует повторно."""
     sent: list[dict[str, Any]] = []
 
-    async def fake_post(url: str, payload: dict[str, Any], timeout: float = 30.0):
+    async def fake_post(
+        url: str,
+        payload: dict[str, Any],
+        timeout: float = 30.0,
+        headers: dict[str, str] | None = None,
+    ):
+        del url, timeout, headers
         sent.append(payload)
         return {"request_id": PATIENT, "facts": [], "model": "stub-extraction"}
 
@@ -89,6 +109,6 @@ async def test_node_extract_uses_premasked_text(
     state = initial_state(PATIENT, NOTE)
     state["masked_text"] = "<PERSON>, кашель"
     state["pii_stats"] = {"pii_masked_count": 1, "pii_types": {"PERSON": 1}}
-    update = await node_extract(state)
+    update = await node_extract(state, _runtime())
     assert sent[0]["text"] == "<PERSON>, кашель"
     assert update["pii_stats"] == state["pii_stats"]

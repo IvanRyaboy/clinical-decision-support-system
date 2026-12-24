@@ -210,6 +210,8 @@ class RecommendationState(TypedDict):
     usage: dict | None
     actor_id: str
     actor_email: str
+    # Ключ одного прогона графа: совпадает с thread_id и Recommendation.request_id.
+    request_id: str
     # После node_merge_patient_context — итоговый возраст (FHIR, иначе из текста).
     patient_age: int | None
     patient_sex: str | None
@@ -232,10 +234,12 @@ def initial_state(
     *,
     actor_id: str = "anonymous",
     actor_email: str = "",
+    request_id: str = "",
 ) -> RecommendationState:
     return {
         "patient_id": str(patient_id),
         "input_text": text,
+        "request_id": request_id,
         "masked_text": None,
         "pii_stats": None,
         "facts": [],
@@ -251,7 +255,7 @@ def initial_state(
         "actor_email": actor_email,
         "patient_age": None,
         "patient_sex": None,
-        # Сбрасывается на каждый запрос: checkpointer хранит state по patient_id.
+        # Каждый запрос — свой thread_id, прошлый state в checkpointer не подмешивается.
         "age_conflict": False,
         "age_source": "none",
         "fhir_age_months": None,
@@ -263,9 +267,14 @@ def initial_state(
     }
 
 
-async def _post_json(url: str, payload: dict[str, Any], timeout: float = 30.0) -> dict[str, Any]:
+async def _post_json(
+    url: str,
+    payload: dict[str, Any],
+    timeout: float = 30.0,
+    headers: dict[str, str] | None = None,
+) -> dict[str, Any]:
     async with httpx.AsyncClient(timeout=timeout) as client:
-        response = await client.post(url, json=payload)
+        response = await client.post(url, json=payload, headers=headers)
         response.raise_for_status()
         data = response.json()
     if not isinstance(data, dict):
@@ -316,16 +325,26 @@ def _sex_from_gender(gender: object) -> str | None:
     return str(gender) if gender in ("male", "female") else "unknown"
 
 
+def _authorization_from_runtime(runtime: Runtime[GraphContext] | None) -> str | None:
+    if runtime is None:
+        return None
+    return (runtime.context or {}).get("authorization")
+
+
+def _auth_headers(runtime: Runtime[GraphContext] | None) -> dict[str, str]:
+    authorization = _authorization_from_runtime(runtime)
+    return {"Authorization": authorization} if authorization else {}
+
+
 async def node_load_patient(
     state: RecommendationState, runtime: Runtime[GraphContext]
 ) -> dict[str, Any]:
     events = [*state.get("events", []), "load_patient"]
-    authorization = (runtime.context or {}).get("authorization")
     try:
         patient = await _get_json(
             f"{settings.ehr_url}/patient/{state['patient_id']}",
             timeout=settings.ehr_timeout_seconds,
-            headers={"Authorization": authorization} if authorization else {},
+            headers=_auth_headers(runtime),
         )
     except (httpx.HTTPError, ValueError) as exc:
         # EHR — best-effort: без контекста возрастные правила просто не срабатывают.
@@ -344,7 +363,9 @@ async def node_load_patient(
     }
 
 
-async def node_extract(state: RecommendationState) -> dict[str, Any]:
+async def node_extract(
+    state: RecommendationState, runtime: Runtime[GraphContext]
+) -> dict[str, Any]:
     # HTTP-эндпоинты маскируют сами, до запуска графа; fallback — чтобы сырой текст не ушёл в
     # extraction при вызове графа в обход них.
     masked_text, pii_stats = state.get("masked_text"), state.get("pii_stats")
@@ -354,6 +375,7 @@ async def node_extract(state: RecommendationState) -> dict[str, Any]:
     payload = await _post_json(
         f"{settings.extraction_url}/extract",
         request.model_dump(mode="json"),
+        headers=_auth_headers(runtime),
     )
     result = ExtractionResult.model_validate(payload)
     return {

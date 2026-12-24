@@ -1,7 +1,7 @@
 """Сквозная проверка поднятого стека (docker compose up): python scripts/verify.py
 
 Шаги: health, auth, login, gateway /recommend, SSE-стрим, audit (цепочка хэшей),
-audit actor_id, identity (JWT), extraction (stub / llm), SSE streaming generate,
+audit actor_id, identity (JWT), extraction (stub / llm), auth /extract и /events, SSE streaming generate,
 retrieval (hybrid search), recommend с источниками (нужен выполненный ingest),
 rules DSL (derived facts, BP-операторы, count, not_exists, 23 правила), patient context (FHIR Patient,
 CRB-65, age-aware retrieval, population-фильтр), PII masking.
@@ -15,7 +15,6 @@ CRB-65, age-aware retrieval, population-фильтр), PII masking.
 from __future__ import annotations
 
 import hashlib
-import itertools
 import json
 import os
 import sys
@@ -213,64 +212,138 @@ def check_stream(token: str | None) -> None:
     ok(f"events: {len(events)}, последнее={events[-1]}")
 
 
-def check_audit() -> None:
+def _audit_actor_id(token: str | None) -> str:
+    if token and _LOGIN_USER_ID:
+        return _LOGIN_USER_ID
+    return "anonymous"
+
+
+def check_audit(token: str | None) -> None:
     print("=== 6. Audit (цепочка хэшей) ===")
+    headers = _auth_headers(token)
+    actor_id = _audit_actor_id(token)
     with httpx.Client(timeout=10.0) as client:
+        if auth_required():
+            r = client.post(
+                f"{AUDIT}/event",
+                json={
+                    "actor_id": actor_id,
+                    "service": "verify",
+                    "action": "verify_probe",
+                    "payload": {"nonce": uuid.uuid4().hex},
+                },
+            )
+            assert r.status_code == 401, f"audit /event без токена -> {r.status_code}"
+            r = client.get(f"{AUDIT}/events", params={"limit": 50})
+            assert r.status_code == 401, f"audit /events без токена -> {r.status_code}"
         r = client.post(
             f"{AUDIT}/event",
             json={
-                "actor_id": "verify",
+                "actor_id": actor_id,
                 "service": "verify",
                 "action": "verify_probe",
                 "payload": {"nonce": uuid.uuid4().hex},
             },
+            headers=headers,
         )
         assert r.status_code == 200, f"audit /event -> {r.status_code}: {r.text[:200]}"
-        r = client.get(f"{AUDIT}/events", params={"limit": 50})
+        r = client.get(f"{AUDIT}/events", params={"limit": 50}, headers=headers)
         assert r.status_code == 200, f"audit /events -> {r.status_code}"
         events = r.json()  # от новых к старым
     assert events[0]["action"] == "verify_probe", events[0]["action"]
-    for newer, older in itertools.pairwise(events):
-        assert newer["prev_hash"] == older["hash"], f"цепочка разорвана на id={newer['id']}"
+    # После фильтра по actor_id соседние записи в выдаче могут быть не соседними в полной цепочке.
     for event in events:
         expected = hashlib.sha256(
             (event["prev_hash"] + json.dumps(event["payload"], sort_keys=True)).encode()
         ).hexdigest()
         assert event["hash"] == expected, f"хэш не сходится у id={event['id']}"
+        assert event.get("actor_id") == actor_id, event
     assert any(e["action"] == "recommendation_completed" for e in events), (
         "gateway не записал recommendation_completed"
     )
-    ok(f"цепочка из {len(events)} событий целостна")
+    ok(f"{len(events)} событий, хэши сходятся, actor_id={actor_id}")
 
 
 def check_audit_actor(token: str | None) -> None:
     print("=== 7. Audit actor_id ===")
-    with httpx.Client(timeout=60.0) as client:
+    headers = _auth_headers(token)
+    with httpx.Client(timeout=90.0) as client:
         r = client.post(
             f"{GATEWAY}/recommend",
             json={"patient_id": PATIENT_ID, "text": TEXT},
-            headers=_auth_headers(token),
+            headers=headers,
         )
         assert r.status_code == 200, f"recommend -> {r.status_code}: {r.text[:200]}"
-        r = client.get(f"{AUDIT}/events", params={"limit": 5})
+        r = client.get(f"{AUDIT}/events", params={"limit": 5}, headers=headers)
         assert r.status_code == 200, f"audit /events -> {r.status_code}"
         events = r.json()
-    completed = next((e for e in events if e.get("action") == "recommendation_completed"), None)
-    assert completed is not None, f"нет recommendation_completed среди {events}"
-    actor_id = str(completed.get("actor_id") or "")
-    if token:
-        expected = _LOGIN_USER_ID
-        assert expected, "login flow не сохранил user_id"
-        assert actor_id == expected, f"actor_id={actor_id!r}, ожидался user_id={expected!r}"
-        assert actor_id != "system", "actor_id всё ещё system"
-        payload = completed.get("payload") or {}
-        if _LOGIN_EMAIL:
-            assert payload.get("email") == _LOGIN_EMAIL, payload
-        evaluation = payload.get("rule_evaluation") or {}
-        assert "ruleset_version" in evaluation, payload
-        assert isinstance(evaluation.get("hits"), list), payload
-    else:
-        assert actor_id != "system", f"actor_id={actor_id!r}"
+        completed = next((e for e in events if e.get("action") == "recommendation_completed"), None)
+        assert completed is not None, f"нет recommendation_completed среди {events}"
+        actor_id = str(completed.get("actor_id") or "")
+        if token:
+            expected = _LOGIN_USER_ID
+            assert expected, "login flow не сохранил user_id"
+            assert actor_id == expected, f"actor_id={actor_id!r}, ожидался user_id={expected!r}"
+            assert actor_id != "system", "actor_id всё ещё system"
+            payload = completed.get("payload") or {}
+            if _LOGIN_EMAIL:
+                assert payload.get("email") == _LOGIN_EMAIL, payload
+            evaluation = payload.get("rule_evaluation") or {}
+            assert "ruleset_version" in evaluation, payload
+            assert isinstance(evaluation.get("hits"), list), payload
+            assert payload.get("request_id"), payload
+        else:
+            assert actor_id != "system", f"actor_id={actor_id!r}"
+
+        # Регрессия checkpointer: второй запрос того же пациента не тащит events первого.
+        first = client.post(
+            f"{GATEWAY}/recommend",
+            json={"patient_id": PATIENT_ID, "text": "кашель 3 дня"},
+            headers=headers,
+        )
+        assert first.status_code == 200, f"recommend A -> {first.status_code}: {first.text[:200]}"
+        request_id_1 = str(first.json().get("request_id") or "")
+        second = client.post(
+            f"{GATEWAY}/recommend",
+            json={"patient_id": PATIENT_ID, "text": "температура 38.5"},
+            headers=headers,
+        )
+        assert second.status_code == 200, f"recommend B -> {second.status_code}: {second.text[:200]}"
+        request_id_2 = str(second.json().get("request_id") or "")
+        assert request_id_1 and request_id_2 and request_id_1 != request_id_2
+        listed = client.get(f"{AUDIT}/events", params={"limit": 10}, headers=headers)
+        assert listed.status_code == 200, f"audit /events -> {listed.status_code}"
+        recent = listed.json()
+        event_a = next(
+            (
+                e
+                for e in recent
+                if e.get("action") == "recommendation_completed"
+                and (e.get("payload") or {}).get("request_id") == request_id_1
+            ),
+            None,
+        )
+        event_b = next(
+            (
+                e
+                for e in recent
+                if e.get("action") == "recommendation_completed"
+                and (e.get("payload") or {}).get("request_id") == request_id_2
+            ),
+            None,
+        )
+        assert event_a is not None, f"нет audit для request_id_1={request_id_1}"
+        assert event_b is not None, f"нет audit для request_id_2={request_id_2}"
+        events_a = list((event_a.get("payload") or {}).get("events") or [])
+        events_b = list((event_b.get("payload") or {}).get("events") or [])
+        assert events_a, event_a
+        assert events_b, event_b
+        assert events_b.count("extract") == 1, f"events B склеены с A: {events_b}"
+        assert len(events_b) <= len(events_a) + 1, (
+            f"events B длиннее ожидаемого: A={events_a} B={events_b}"
+        )
+        if token:
+            assert all(e.get("actor_id") == _LOGIN_USER_ID for e in recent), recent
     ok(f"audit actor_id={actor_id}")
 
 
@@ -297,11 +370,20 @@ def check_identity() -> None:
     ok(f"register/login/me для {email}")
 
 
-def check_extraction_modes() -> None:
+def check_extraction_modes(token: str | None) -> None:
     print("=== 9. Extraction modes ===")
     # Таймаут с запасом: в llm-режиме это уже настоящий вызов модели.
     with httpx.Client(timeout=60.0) as client:
-        r = client.post(f"{EXTRACTION}/extract", json={"patient_id": PATIENT_ID, "text": TEXT})
+        if auth_required():
+            r = client.post(
+                f"{EXTRACTION}/extract", json={"patient_id": PATIENT_ID, "text": TEXT}
+            )
+            assert r.status_code == 401, f"extract без токена -> {r.status_code}"
+        r = client.post(
+            f"{EXTRACTION}/extract",
+            json={"patient_id": PATIENT_ID, "text": TEXT},
+            headers=_auth_headers(token),
+        )
     assert r.status_code == 200, f"extract -> {r.status_code}: {r.text[:200]}"
     body = r.json()
     mode = body.get("mode")
@@ -686,7 +768,9 @@ def check_patient_context(token: str | None) -> None:
             f"no ACS source for unknown age: {body['sources']}"
         )
         assert "Возраст пациента неизвестен" in body["summary"], body["summary"]
-        events = client.get(f"{AUDIT}/events", params={"limit": 10}).json()
+        events = client.get(
+            f"{AUDIT}/events", params={"limit": 10}, headers=_auth_headers(token)
+        ).json()
         payload = next(
             e["payload"]
             for e in events
@@ -718,7 +802,9 @@ def check_patient_context(token: str | None) -> None:
         ok("child paracetamol chunk available, adult excluded")
 
         def last_recommendation_payload(patient_id: str) -> dict:
-            events = client.get(f"{AUDIT}/events", params={"limit": 10}).json()
+            events = client.get(
+                f"{AUDIT}/events", params={"limit": 10}, headers=_auth_headers(token)
+            ).json()
             return next(
                 e["payload"]
                 for e in events
@@ -1037,6 +1123,36 @@ def check_patient_context(token: str | None) -> None:
         guard = "401 without auth, " if auth_required() else ""
         ok(f"/patient/{{id}}: {guard}200 with token")
 
+        # 14.42: /extract auth
+        if auth_required():
+            r = client.post(
+                f"{EXTRACTION}/extract",
+                json={"patient_id": PATIENT_ID, "text": "кашель"},
+            )
+            assert r.status_code == 401, f"expected 401 on /extract without auth: {r.status_code}"
+        r = client.post(
+            f"{EXTRACTION}/extract",
+            json={"patient_id": PATIENT_ID, "text": "кашель"},
+            headers=_auth_headers(token),
+        )
+        assert r.status_code == 200, f"/extract with token -> {r.status_code}: {r.text[:200]}"
+        guard = "401 without auth, " if auth_required() else ""
+        ok(f"/extract: {guard}200 with token")
+
+        # 14.43: /events auth + filter
+        if auth_required():
+            r = client.get(f"{AUDIT}/events?limit=5")
+            assert r.status_code == 401, f"expected 401 on /events without auth: {r.status_code}"
+        r = client.get(f"{AUDIT}/events?limit=5", headers=_auth_headers(token))
+        assert r.status_code == 200, f"/events with token -> {r.status_code}: {r.text[:200]}"
+        events = r.json()
+        expected_actor = _audit_actor_id(token)
+        for event in events:
+            assert event.get("actor_id") is not None
+            assert event.get("actor_id") == expected_actor, event
+        guard = "401 without auth, " if auth_required() else ""
+        ok(f"/events: {guard}filtered by actor_id")
+
 
 def check_pii_masking(token: str | None) -> None:
     print("=== 15. PII masking ===")
@@ -1054,7 +1170,9 @@ def check_pii_masking(token: str | None) -> None:
                 headers=_auth_headers(token),
             )
             assert r.status_code == 200, f"recommend {pid}: {r.status_code}: {r.text[:200]}"
-            events = client.get(f"{AUDIT}/events", params={"limit": 10}).json()
+            events = client.get(
+                f"{AUDIT}/events", params={"limit": 10}, headers=_auth_headers(token)
+            ).json()
             payload = next(
                 e["payload"]
                 for e in events
@@ -1119,10 +1237,10 @@ def main() -> int:
         token = check_login_flow()
         check_gateway(token)
         check_stream(token)
-        check_audit()
+        check_audit(token)
         check_audit_actor(token)
         check_identity()
-        check_extraction_modes()
+        check_extraction_modes(token)
         check_streaming(token)
         check_retrieval()
         check_recommend_with_rag(token)

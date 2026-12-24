@@ -16,7 +16,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from client.api import CDSSApi
+from client.api import APIError, CDSSApi, UnauthorizedError
 
 _COLUMNS = ["id", "timestamp", "actor_id", "service", "action", "hash[:12]"]
 _REFRESH_MS = 30_000
@@ -70,10 +70,17 @@ class AuditPanel(QWidget):
         try:
             events = await self.api.get_audit_events(50)
             self._fill_table(events)
+        except UnauthorizedError:
+            self._show_error("Сессия истекла. Войдите снова.")
+        except APIError as exc:
+            self._show_error(f"Ошибка загрузки аудита: {exc.detail}")
         except Exception as exc:  # noqa: BLE001 — UI: показать ошибку, не ронять окно
-            self.table.setRowCount(1)
-            self.table.setItem(0, 0, QTableWidgetItem(f"Ошибка: {exc}"))
-            for col in range(1, len(_COLUMNS)):
-                self.table.setItem(0, col, QTableWidgetItem(""))
+            self._show_error(f"Ошибка: {exc}")
         finally:
             self._refreshing = False
+
+    def _show_error(self, message: str) -> None:
+        self.table.setRowCount(1)
+        self.table.setItem(0, 0, QTableWidgetItem(message))
+        for col in range(1, len(_COLUMNS)):
+            self.table.setItem(0, col, QTableWidgetItem(""))
