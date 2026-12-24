@@ -218,12 +218,18 @@ class CDSSApi:
                 yield {"event": sse.event or "message", "data": data}
 
     async def list_patients(self) -> list[dict[str, Any]]:
-        """GET /patients ehr_connector. Реестр недоступен — пустой список, UUID вводят вручную."""
+        """GET /patients ehr_connector. Реестр недоступен — пустой список, UUID вводят вручную.
+
+        401 — не «реестр недоступен»: callback повторного входа и UnauthorizedError.
+        """
         try:
             response = await self._client.get(
                 f"{self._url_for_service('ehr_connector')}/patients",
+                headers=self._headers(),
                 timeout=PATIENTS_TIMEOUT_SECONDS,
             )
+            if response.status_code == 401:
+                self._check_response(response)
             response.raise_for_status()
             patients = response.json()["patients"]
             if not isinstance(patients, list):

@@ -967,13 +967,20 @@ def check_patient_context(token: str | None) -> None:
         else:
             ok("summary без «неприменимо» при неизвестной длительности")
 
-        # 14.36: реестр для выбора пациента в клиенте.
-        r = client.get(f"{EHR}/patients")
+        # 14.36: реестр для выбора пациента в клиенте — только с токеном.
+        if auth_required():
+            for headers in ({}, {"Authorization": "Bearer garbage"}):
+                r = client.get(f"{EHR}/patients", headers=headers)
+                assert r.status_code == 401, f"/patients {headers} -> {r.status_code}, ожидался 401"
+        else:
+            skipped("AUTH_REQUIRED=false, проверка 401 на /patients пропущена")
+        r = client.get(f"{EHR}/patients", headers=_auth_headers(token))
         assert r.status_code == 200, f"/patients -> {r.status_code}: {r.text[:200]}"
         patients = r.json().get("patients", [])
         assert len(patients) >= 3, f"expected >=3 patients: {patients}"
         assert all("patient_id" in p and isinstance(p.get("age"), int) for p in patients), patients
-        ok(f"/patients returns {len(patients)} registered patients")
+        guard = "401 without auth, " if auth_required() else ""
+        ok(f"/patients: {guard}200 with token, {len(patients)} patients")
 
         # 14.37: Recommendation содержит метаданные клинического контекста.
         body = recommend(child, "температура 38.5, кашель")

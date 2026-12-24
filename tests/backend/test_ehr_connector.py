@@ -15,6 +15,7 @@ from fhir.resources.patient import Patient
 
 from services.ehr_connector.app import main as ehr
 from shared.settings import settings
+from tests.conftest import auth_headers, make_access_token
 
 ADULT = "00000000-0000-0000-0000-000000000001"
 ELDERLY = "00000000-0000-0000-0000-000000000003"
@@ -69,8 +70,43 @@ def test_health_reports_registry(client: TestClient) -> None:
     assert body["checks"] == {"patients_loaded": True, "count": 3}
 
 
-def test_patients_list(client: TestClient) -> None:
+def _list_patients(client: TestClient) -> list[dict]:
+    response = client.get("/patients", headers=auth_headers())
+    assert response.status_code == 200, response.text
+    return response.json()["patients"]
+
+
+def test_patients_list_unauthorized(client: TestClient) -> None:
     response = client.get("/patients")
+    assert response.status_code == 401
+    assert response.headers["WWW-Authenticate"] == "Bearer"
+    assert "Adult" not in response.text
+
+
+@pytest.mark.parametrize(
+    "token", ["garbage", make_access_token(secret="other-secret"), make_access_token(ttl_hours=-1)]
+)
+def test_patients_list_invalid_token(client: TestClient, token: str) -> None:
+    response = client.get("/patients", headers={"Authorization": f"Bearer {token}"})
+    assert response.status_code == 401
+    assert "Adult" not in response.text
+
+
+def test_patients_list_open_when_auth_disabled(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(settings, "auth_required", False)
+    assert client.get("/patients").status_code == 200
+
+
+def test_health_and_single_patient_need_no_token(client: TestClient) -> None:
+    """GET /patient/{id} — внутренний вызов gateway, он не передаёт Authorization."""
+    assert client.get("/health").status_code == 200
+    assert client.get(f"/patient/{ADULT}").status_code == 200
+
+
+def test_patients_list(client: TestClient) -> None:
+    response = client.get("/patients", headers=auth_headers())
     assert response.status_code == 200
     patients = response.json()["patients"]
     assert len(patients) >= 3
@@ -83,7 +119,7 @@ def test_patients_list(client: TestClient) -> None:
 
 
 def test_patients_list_excludes_default(client: TestClient) -> None:
-    patients = client.get("/patients").json()["patients"]
+    patients = _list_patients(client)
     assert len(patients) == 3
     assert "Unknown Patient" not in [p["full_name"] for p in patients]
 
@@ -97,7 +133,7 @@ def test_patients_list_bad_birth_date_gives_no_age(
     path.write_text(json.dumps({"patients": {ADULT: record}}), encoding="utf-8")
     monkeypatch.setattr(settings, "patients_path", str(path))
     with TestClient(ehr.app) as client:
-        (patient,) = client.get("/patients").json()["patients"]
+        (patient,) = _list_patients(client)
     assert patient["age"] is None
     assert patient["full_name"] == ADULT
 
@@ -116,4 +152,4 @@ def test_broken_registry_degrades_to_default(
         body = _get(client, ADULT)
         assert body["gender"] == "unknown"
         assert body.get("birthDate") is None
-        assert client.get("/patients").json() == {"patients": []}
+        assert _list_patients(client) == []

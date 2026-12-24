@@ -10,7 +10,6 @@ from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from sse_starlette.sse import EventSourceResponse
 
-from services.gateway.app.auth_dep import get_current_user
 from services.gateway.app.graph import (
     RecommendationState,
     graph,
@@ -19,6 +18,7 @@ from services.gateway.app.graph import (
     unique_sources,
 )
 from services.gateway.app.pii import PIIMaskingError, mask_for_llm
+from shared.auth_dep import get_current_user
 from shared.logging import RequestLoggingMiddleware, configure_logging
 from shared.schemas import (
     AuditEventIn,

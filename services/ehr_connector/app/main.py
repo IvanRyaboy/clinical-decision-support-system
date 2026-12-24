@@ -6,12 +6,13 @@ from pathlib import Path
 from typing import Any
 
 import structlog
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI
 from fhir.resources.humanname import HumanName
 from fhir.resources.patient import Patient
 
+from shared.auth_dep import get_current_user
 from shared.logging import RequestLoggingMiddleware, configure_logging
-from shared.schemas import HealthStatus
+from shared.schemas import CurrentUser, HealthStatus
 from shared.settings import settings
 
 SERVICE = "ehr_connector"
@@ -84,8 +85,14 @@ def _age_years(birth_date: str | None) -> int | None:
 
 
 @app.get("/patients")
-async def list_patients() -> dict[str, list[dict[str, Any]]]:
-    """Пациенты реестра для выбора в клиенте. default сюда не входит: он для неизвестных id."""
+async def list_patients(
+    user: CurrentUser = Depends(get_current_user),  # noqa: B008 — FastAPI Depends
+) -> dict[str, list[dict[str, Any]]]:
+    """Пациенты реестра для выбора в клиенте. default сюда не входит: он для неизвестных id.
+
+    Только с Bearer JWT: ФИО и даты рождения — врачебная тайна.
+    """
+    log.info("patients_listed", user_id=user.user_id)
     result = []
     for patient_id, record in app.state.patients.items():
         full_name = f"{record.get('family_name', '')} {record.get('given_name', '')}".strip()

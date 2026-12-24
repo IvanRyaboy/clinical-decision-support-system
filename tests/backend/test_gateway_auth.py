@@ -12,8 +12,8 @@ from fastapi import HTTPException
 from httpx import ASGITransport, AsyncClient
 from jose import jwt
 
-from services.gateway.app.auth_dep import get_current_user
 from services.gateway.app.main import app as gateway_app
+from shared.auth_dep import get_current_user
 from shared.schemas import CurrentUser
 from shared.settings import settings
 from tests.conftest import auth_headers, make_access_token

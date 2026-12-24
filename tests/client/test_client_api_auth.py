@@ -64,6 +64,41 @@ async def test_recommend_401_calls_callback_and_raises() -> None:
     assert called["n"] == 1
 
 
+async def test_list_patients_sends_auth() -> None:
+    seen: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((request.url.path, request.headers.get("Authorization", "")))
+        return httpx.Response(200, json={"patients": [{"patient_id": "p-1"}]})
+
+    api = CDSSApi()
+    await api.close()
+    _install_mock(api, handler)
+    api.set_token("abc")
+    try:
+        patients = await api.list_patients()
+    finally:
+        await api.close()
+    assert patients == [{"patient_id": "p-1"}]
+    assert seen == [("/patients", "Bearer abc")]
+
+
+async def test_list_patients_401_triggers_unauthorized() -> None:
+    """Истёкший токен — это повторный вход, а не «реестр недоступен»."""
+    called: list[int] = []
+    api = CDSSApi()
+    await api.close()
+    _install_mock(api, lambda _: httpx.Response(401, json={"detail": "Invalid token"}))
+    api.set_token("expired")
+    api.set_on_unauthorized(lambda: called.append(1))
+    try:
+        with pytest.raises(UnauthorizedError):
+            await api.list_patients()
+    finally:
+        await api.close()
+    assert called == [1]
+
+
 async def test_health_all_does_not_send_token() -> None:
     headers_seen: list[str] = []
 

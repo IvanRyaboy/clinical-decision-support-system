@@ -1,3 +1,6 @@
+# --reload следит только за services/ и shared/: правки tests/, scripts/, migrations/ не должны
+# перезапускать сервисы (retrieval заново грузит модель эмбеддингов). --reload-exclude 'tests/*'
+# не подходит: вложенные tests/backend/*.py под этот glob не попадают.
 x-service-base: &service-base
   build: .
   volumes:
@@ -42,7 +45,7 @@ services:
 
   gateway:
     <<: *service-base
-    command: uvicorn services.gateway.app.main:app --host 0.0.0.0 --port 8000 --reload
+    command: uvicorn services.gateway.app.main:app --host 0.0.0.0 --port 8000 --reload --reload-dir services --reload-dir shared
     ports:
       - "8000:8000"
     depends_on:
@@ -51,13 +54,13 @@ services:
 
   extraction:
     <<: *service-base
-    command: uvicorn services.extraction.app.main:app --host 0.0.0.0 --port 8001 --reload
+    command: uvicorn services.extraction.app.main:app --host 0.0.0.0 --port 8001 --reload --reload-dir services --reload-dir shared
     ports:
       - "8001:8001"
 
   rules:
     <<: *service-base
-    command: uvicorn services.rules.app.main:app --host 0.0.0.0 --port 8002 --reload
+    command: uvicorn services.rules.app.main:app --host 0.0.0.0 --port 8002 --reload --reload-dir services --reload-dir shared
     # YAML merge не объединяет списки: базовые тома + read-only ruleset из git.
     volumes:
       - ./services:/app/services
@@ -73,7 +76,7 @@ services:
 
   retrieval:
     <<: *service-base
-    command: uvicorn services.retrieval.app.main:app --host 0.0.0.0 --port 8003 --reload
+    command: uvicorn services.retrieval.app.main:app --host 0.0.0.0 --port 8003 --reload --reload-dir services --reload-dir shared
     # YAML merge не объединяет списки, поэтому базовые тома перечислены заново + кэш моделей.
     volumes:
       - ./services:/app/services
@@ -95,19 +98,19 @@ services:
 
   terminology:
     <<: *service-base
-    command: uvicorn services.terminology.app.main:app --host 0.0.0.0 --port 8004 --reload
+    command: uvicorn services.terminology.app.main:app --host 0.0.0.0 --port 8004 --reload --reload-dir services --reload-dir shared
     ports:
       - "8004:8004"
 
   ehr_connector:
     <<: *service-base
-    command: uvicorn services.ehr_connector.app.main:app --host 0.0.0.0 --port 8005 --reload
+    command: uvicorn services.ehr_connector.app.main:app --host 0.0.0.0 --port 8005 --reload --reload-dir services --reload-dir shared
     ports:
       - "8005:8005"
 
   audit:
     <<: *service-base
-    command: uvicorn services.audit.app.main:app --host 0.0.0.0 --port 8006 --reload
+    command: uvicorn services.audit.app.main:app --host 0.0.0.0 --port 8006 --reload --reload-dir services --reload-dir shared
     ports:
       - "8006:8006"
     depends_on:
@@ -116,13 +119,13 @@ services:
 
   policy:
     <<: *service-base
-    command: uvicorn services.policy.app.main:app --host 0.0.0.0 --port 8007 --reload
+    command: uvicorn services.policy.app.main:app --host 0.0.0.0 --port 8007 --reload --reload-dir services --reload-dir shared
     ports:
       - "8007:8007"
 
   identity:
     <<: *service-base
-    command: uvicorn services.identity.app.main:app --host 0.0.0.0 --port 8008 --reload
+    command: uvicorn services.identity.app.main:app --host 0.0.0.0 --port 8008 --reload --reload-dir services --reload-dir shared
     ports:
       - "8008:8008"
 

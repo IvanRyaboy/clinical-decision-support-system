@@ -1,4 +1,4 @@
-"""Локальная проверка JWT для gateway: общий jwt_secret с identity, без сетевого вызова."""
+"""Локальная проверка JWT (gateway, ehr_connector): общий jwt_secret с identity, без сети."""
 
 from __future__ import annotations
 

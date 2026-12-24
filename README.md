@@ -669,6 +669,11 @@ Invoke-RestMethod -Method Post http://127.0.0.1:8003/search -ContentType 'applic
   `GET /patients` ehr_connector: 3 пациента реестра (без `default`) с ФИО, возрастом и полом, плюс
   «Unknown (ввести UUID вручную)». Ответ: `{"patients": [{patient_id, full_name, birth_date,
   gender, age}]}`; `age` — полные годы или `null`.
+- `GET /patients` требует Bearer JWT, как `/recommend` (общий `shared/auth_dep.py`): без токена или
+  с недействительным — `401`. Клиент передаёт `Authorization`; на `401` показывает повторный вход,
+  а не «Реестр недоступен». При `AUTH_REQUIRED=false` список открыт.
+- `GET /patient/{patient_id}` — внутренний вызов gateway → ehr_connector, токен не нужен: врача
+  аутентифицирует gateway. `GET /health` открыт.
 - Если реестр недоступен (таймаут 5 с, ошибка HTTP), в списке — «Реестр недоступен» и ручной ввод
   UUID. Пациент по умолчанию в этом случае не подставляется: врач выбирает ручной ввод явно.
 - Панель «Контекст пациента» над рекомендацией: возраст и источник (EHR / по тексту / неизвестен),
@@ -690,9 +695,13 @@ Invoke-RestMethod -Method Post http://127.0.0.1:8003/search -ContentType 'applic
 - Выбор пациента не показывает детали FHIR (дату рождения, адрес): только «ФИО, возраст, пол».
 - Список пациентов загружается один раз при открытии окна. Если реестр был недоступен,
   перезапустите клиент.
-- `GET /patients`, как и `GET /patient/{id}`, не требует токена и отдаёт ФИО и даты рождения всего
-  реестра любому, кто достаёт порт 8005. Для синтетических данных это приемлемо; перед реальными
-  данными нужна аутентификация или закрытый порт.
+- **Реестр ещё не закрыт полностью — перед реальными данными это нужно исправить:**
+  - `GET /patient/{id}` отдаёт ФИО и дату рождения без токена любому, кто достаёт порт 8005, а id
+    тестовых пациентов идут подряд. Для clinic-mode: не публиковать порт и проксировать реестр
+    через gateway (или передавать `Authorization` из gateway).
+  - Токен для `GET /patients` может получить кто угодно: `POST /auth/register` на порту 8008 открыт.
+    Ролей нет (фаза 11b, OPA).
+  - Токен проверяется только по подписи: удаление пользователя не отзывает выданный JWT (до 24 ч).
 - Предупреждение «Источник не найден» появляется и тогда, когда retrieval не ответил за 15 с:
   источников в таком ответе нет ни у одного правила.
 
@@ -1013,6 +1022,38 @@ docker compose run --rm gateway pytest tests/backend/ -m integration_llm -v
 
 По умолчанию маркер `integration_llm` отключён (`addopts` в `pyproject.toml`).
 
+## Разработка и troubleshooting
+
+### Автоперезагрузка сервисов
+
+В `docker-compose.yml` uvicorn запущен с `--reload --reload-dir services --reload-dir shared`:
+правки `tests/`, `scripts/` и `migrations/` не перезапускают сервисы, в том числе retrieval с
+моделью эмбеддингов (после его перезапуска первые поиски могут идти дольше таймаута gateway 15 с).
+Правки `services/` и `shared/` по-прежнему перезапускают все сервисы.
+
+`--reload-exclude 'tests/*'` не используется: под этот glob не попадают вложенные файлы вроде
+`tests/backend/test_canonical.py`.
+
+После изменения `docker-compose.yml` нужен `docker compose up -d` (пересоздаёт контейнеры);
+`docker compose restart` старую команду не меняет.
+
+`verify.py` может упасть с `RemoteProtocolError`, если во время прогона сервис перезагружается
+после правки `.py` в `services/` или `shared/`. Дождитесь, пока стек поднимется (все `/health`
+отвечают), и запустите заново.
+
+### Очистка тестовых пользователей
+
+`verify.py` и smoke-прогоны регистрируют пользователей в identity.
+
+```bash
+docker compose run --rm gateway python scripts/cleanup_test_users.py           # dry-run: только список
+docker compose run --rm gateway python scripts/cleanup_test_users.py --apply   # удалить
+```
+
+Удаляются адреса с префиксом `smoke-` или `verify-` на доменах `example.com` / `test.com`; удаление
+необратимо, записи audit не меняются. Другие префиксы добавляются явно, например
+`--prefix pytest-` (пользователи из `integration_llm`).
+
 ## Известные ограничения
 
 ### Windows / Docker Desktop: localhost и IPv6
@@ -1063,6 +1104,8 @@ Docker Desktop на Windows пробрасывает порты только н�
 - v0.10.3 — ruff cleanup: форматирование и безопасные исправления, без изменения поведения.
 - v0.10.4 — фаза 11d: метаданные клинического контекста в `Recommendation` и SSE `done`,
   `GET /patients`, выбор пациента и панель «Контекст пациента» в клиенте.
+- v0.10.5 — fix фазы 11d: `GET /patients` только с Bearer JWT (`shared/auth_dep.py`), reload только
+  по `services/` и `shared/`, `scripts/cleanup_test_users.py`.
 
 ## Структура проекта
 
