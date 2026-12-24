@@ -1015,6 +1015,28 @@ def check_pii_masking(token: str | None) -> None:
         assert payload.get("age_source") == "text", f"'5 лет' must not be masked: {payload}"
         ok("'мальчик 5 лет': not masked, age extracted")
 
+        # 15.6–15.7: имена, которые до 11a fix уходили в LLM.
+        for name_note, leaked in (
+            ("Коваленко Иван, кашель 3 дня", "коваленко"),
+            ("Бойко Иван, кашель 3 дня", "бойко"),
+            ("иванов иван иванович, кашель 3 дня, температура 38.5", "иванов"),
+        ):
+            body, payload = recommend(PATIENT_ID, name_note)
+            response_text = json.dumps(body, ensure_ascii=False).lower()
+            assert leaked not in response_text, f"{leaked} leaked: {response_text[:200]}"
+            assert payload["pii_stats"]["pii_masked_count"] >= 1, payload["pii_stats"]
+            ok(f"'{name_note.split(',')[0]}' masked")
+        entities = {f.get("canonical_entity") for f in body["facts"]}
+        assert "body_temperature" in entities, f"temperature lost after masking: {entities}"
+        ok("temperature extracted from lowercase note")
+
+        # 15.8: клинический текст не принимается за PII.
+        body, payload = recommend(PATIENT_ID, "принимает парацетамол давно, кашель")
+        assert payload["pii_stats"]["pii_masked_count"] == 0, payload["pii_stats"]
+        entities = {f.get("canonical_entity") for f in body["facts"]}
+        assert "paracetamol" in entities, f"medication lost: {entities}"
+        ok("'парацетамол давно' not masked, medication extracted")
+
 
 def main() -> int:
     if hasattr(sys.stdout, "reconfigure"):

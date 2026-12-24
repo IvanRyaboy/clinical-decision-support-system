@@ -7,7 +7,8 @@ from uuid import UUID, uuid4
 
 import httpx
 import structlog
-from fastapi import Depends, FastAPI, HTTPException, Query
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from sse_starlette.sse import EventSourceResponse
 
@@ -19,7 +20,7 @@ from services.gateway.app.graph import (
     rules_with_missing_sources,
     unique_sources,
 )
-from services.gateway.app.pii import mask_for_llm
+from services.gateway.app.pii import PIIMaskingError, mask_for_llm
 from shared.clients import make_client
 from shared.logging import RequestLoggingMiddleware, configure_logging
 from shared.schemas import (
@@ -62,6 +63,17 @@ configure_logging(SERVICE)
 app = FastAPI(title="cdss-gateway", lifespan=lifespan)
 app.add_middleware(RequestLoggingMiddleware, service=SERVICE)
 log = structlog.get_logger()
+
+PII_BLOCKED_DETAIL = (
+    "PII masking failed. Request blocked to protect personal data. Retry or contact admin."
+)
+
+
+@app.exception_handler(PIIMaskingError)
+async def pii_masking_blocked(request: Request, exc: PIIMaskingError) -> JSONResponse:
+    """503 для всех путей, где маскирование идёт до ответа клиенту."""
+    log.error("pii_masking_blocked_request", path=request.url.path, error=str(exc))
+    return JSONResponse(status_code=503, content={"detail": PII_BLOCKED_DETAIL})
 
 
 async def _call(
@@ -235,6 +247,8 @@ async def recommend_stream(
     log.info("recommend_stream", user_id=user.user_id)
     actor_id = user.user_id
     actor_email = user.email
+    # До EventSourceResponse: после начала стрима статус 503 вернуть уже нельзя.
+    masked_text, pii_stats = mask_for_llm(text)
 
     async def event_stream() -> AsyncIterator[dict[str, str]]:
         request_id = uuid4()
@@ -244,6 +258,8 @@ async def recommend_stream(
             actor_id=actor_id,
             actor_email=actor_email,
         )
+        state_in["masked_text"] = masked_text
+        state_in["pii_stats"] = pii_stats
         config = _thread_config(patient_id, emit_tokens=True)
         merged: dict[str, Any] = dict(state_in)
         generate_step_sent = False

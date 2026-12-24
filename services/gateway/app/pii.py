@@ -3,6 +3,7 @@
 Presidio `PatternRecognizer` вызывается напрямую, без `AnalyzerEngine`: тому нужна spaCy-модель,
 а регулярным выражениям она не нужна.
 
+Fail-closed: если маскирование упало, поднимается PIIMaskingError и текст никуда не уходит.
 Plaintext PII не пишется ни в лог, ни в stats — только счётчики и типы.
 """
 
@@ -18,6 +19,11 @@ from presidio_anonymizer.entities import OperatorConfig
 from shared.settings import settings
 
 log = structlog.get_logger()
+
+
+class PIIMaskingError(RuntimeError):
+    """Raised when PII masking fails and fail-closed mode is required."""
+
 
 _PLACEHOLDERS = {
     "PERSON": "<PERSON>",
@@ -48,6 +54,12 @@ _SURNAME = (
     r"(?:а|у|ым|ой)?"
 )
 _PATRONYMIC = r"[А-ЯЁ][а-яё]*(?:ович|евич|ич|овн|евн|ичн|инишн)(?:а|у|ем|е|ы|ой)?"
+# Окончания, которые есть и у обычных слов («Только», «Сухих»): фамилией считаются лишь рядом
+# с именем из списка или после «Имя Отчество».
+_SURNAME_WITH_NAME = r"[А-ЯЁ][а-яё]+(?:ко|ич|ых|их)"
+# Отчество для записи без заглавных. Только мужское: женские «-овна/-ична» есть у обычных слов
+# («неровна», «типична»), поэтому без имени из списка они не считаются.
+_PATRONYMIC_ANY_CASE = r"[а-яё]{2,}(?:ович|евич)(?:а|у|ем|е)?"
 _INITIALS = r"[А-ЯЁ]\.[ \t]?[А-ЯЁ]\."
 # Для порядка «Фамилия Имя» без отчества: по одному окончанию имя не узнать, нужен список.
 _FIRST_NAMES = (
@@ -64,8 +76,18 @@ _FIRST_NAMES = (
 _PERSON_PATTERNS = {
     # Иванов Иван Иванович
     "fio_full": rf"\b{_NOT_NAME}{_WORD}{_SP}{_WORD}{_SP}{_PATRONYMIC}\b",
+    # иванов иван иванович, ИВАНОВА АННА ПЕТРОВНА
+    "fio_full_any_case_known_name": (
+        rf"(?i)\b{_NOT_NAME}{_WORD}{_SP}{_FIRST_NAMES}{_SP}{_PATRONYMIC}\b"
+    ),
+    # иванова ивана ивановича — имя в косвенном падеже или не из списка
+    "fio_full_any_case_male": (
+        rf"(?i)\b{_NOT_NAME}{_WORD}{_SP}{_WORD}{_SP}{_PATRONYMIC_ANY_CASE}\b"
+    ),
     # Иван Иванович Коваленко
-    "name_patronymic_surname": rf"\b{_NOT_NAME}{_WORD}{_SP}{_PATRONYMIC}{_SP}{_SURNAME}\b",
+    "name_patronymic_surname": (
+        rf"\b{_NOT_NAME}{_WORD}{_SP}{_PATRONYMIC}{_SP}(?:{_SURNAME}|{_SURNAME_WITH_NAME})\b"
+    ),
     # Иван Иванович
     "name_patronymic": rf"\b{_NOT_NAME}{_WORD}{_SP}{_PATRONYMIC}\b",
     # Иванов И.И.
@@ -75,7 +97,11 @@ _PERSON_PATTERNS = {
     # Иван Иванов
     "name_surname": rf"\b{_NOT_NAME}{_WORD}{_SP}{_NOT_DRUG}{_SURNAME}\b",
     # Иванов Иван
-    "surname_name": rf"\b{_NOT_NAME}{_SURNAME}{_SP}{_FIRST_NAMES}\b",
+    "surname_name": (
+        rf"\b{_NOT_NAME}(?:{_SURNAME}|{_SURNAME_WITH_NAME}){_SP}{_FIRST_NAMES}\b"
+    ),
+    # Иван Бойко
+    "name_surname_listed": rf"\b{_FIRST_NAMES}{_SP}{_SURNAME_WITH_NAME}\b",
     # пациент Иванов
     "labelled_surname": (
         r"(?<=\b(?:[Пп]ациент(?:ка)?|[Бб]ольн(?:ой|ая)|ФИО:?|[Фф]амилия:?)[ \t]+)"
@@ -168,8 +194,8 @@ def _merge_overlaps(results: list[RecognizerResult]) -> list[RecognizerResult]:
 def mask_pii(text: str) -> tuple[str, dict[str, Any]]:
     """Возвращает (masked_text, {"pii_masked_count": N, "pii_types": {тип: N}}).
 
-    Fail-open: при ошибке Presidio текст возвращается как есть, а в stats появляется "error"
-    (только класс исключения — сообщение могло бы процитировать текст пациента).
+    Любая ошибка Presidio — PIIMaskingError: немаскированный текст вызывающему не возвращается.
+    В исключении и логе только класс ошибки — сообщение могло бы процитировать текст пациента.
     """
     if not text or not text.strip():
         return text, {"pii_masked_count": 0, "pii_types": {}}
@@ -196,9 +222,12 @@ def mask_pii(text: str) -> tuple[str, dict[str, Any]]:
         for result in results:
             types[result.entity_type] = types.get(result.entity_type, 0) + 1
         return anonymized.text, {"pii_masked_count": len(results), "pii_types": types}
-    except Exception as exc:  # noqa: BLE001 — сбой маскирования не должен ронять запрос
-        log.warning("pii_masking_failed", error=type(exc).__name__)
-        return text, {"pii_masked_count": 0, "pii_types": {}, "error": type(exc).__name__}
+    except Exception as exc:  # noqa: BLE001 — любой сбой блокирует запрос
+        log.warning(
+            "pii_masking_failed", error_type=type(exc).__name__, error_category="fail_closed"
+        )
+        # from None: traceback исходной ошибки не должен попасть в лог вместе с текстом.
+        raise PIIMaskingError(f"PII masking failed: {type(exc).__name__}") from None
 
 
 def mask_for_llm(text: str) -> tuple[str, dict[str, Any]]:

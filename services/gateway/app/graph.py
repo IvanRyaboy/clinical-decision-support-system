@@ -327,7 +327,10 @@ async def node_load_patient(state: RecommendationState) -> dict[str, Any]:
 
 
 async def node_extract(state: RecommendationState) -> dict[str, Any]:
-    masked_text, pii_stats = mask_for_llm(state["input_text"])
+    # SSE-эндпоинт маскирует сам, до открытия стрима. PIIMaskingError здесь не перехватывается.
+    masked_text, pii_stats = state.get("masked_text"), state.get("pii_stats")
+    if masked_text is None:
+        masked_text, pii_stats = mask_for_llm(state["input_text"])
     request = ExtractionRequest(patient_id=state["patient_id"], text=masked_text)
     payload = await _post_json(
         f"{settings.extraction_url}/extract",

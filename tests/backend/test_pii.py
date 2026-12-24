@@ -159,18 +159,49 @@ def test_empty_text(text: str) -> None:
     assert mask_pii(text) == (text, {"pii_masked_count": 0, "pii_types": {}})
 
 
-def test_presidio_error_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
-    def broken() -> None:
-        raise RuntimeError(f"boom on: {NOTE}")
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Коваленко Иван",
+        "Шевчук Мария",
+        "Бойко Иван",
+        "Иван Бойко",
+        "Ковалевич Анна",
+        "Черных Олег",
+        "Долгих Мария",
+        "Иван Иванович Бойко",
+        "иванов иван иванович",
+        "иванова анна петровна",
+        "иванова ивана ивановича",
+        "ИВАНОВ ИВАН ИВАНОВИЧ",
+    ],
+)
+def test_mask_extended_name_forms(text: str) -> None:
+    masked, stats = mask_pii(f"{text}, кашель")
+    assert masked == "<PERSON>, кашель"
+    assert stats == {"pii_masked_count": 1, "pii_types": {"PERSON": 1}}
 
-    log = MagicMock()
-    monkeypatch.setattr("services.gateway.app.pii._get_engines", broken)
-    monkeypatch.setattr("services.gateway.app.pii.log", log)
-    masked, stats = mask_pii(NOTE)
-    assert masked == NOTE
-    assert stats == {"pii_masked_count": 0, "pii_types": {}, "error": "RuntimeError"}
-    # Сообщение исключения может цитировать заметку — его нет ни в логе, ни в stats.
-    assert "Иванов" not in repr(log.mock_calls)
+
+def test_mask_lowercase_fio_keeps_temperature() -> None:
+    masked, _ = mask_pii("иванов иван иванович, температура 38.5")
+    assert masked == "<PERSON>, температура 38.5"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "принимает парацетамол давно",
+        "кашель 3 дня, температура 38.5, парацетамол 500 мг",
+        "температура тела равна 38.5",
+        "клиническая картина типична",
+        "поверхность языка неровна",
+        "глюкоза на прежнем уровне",
+        "левый лицевой паралич",
+        "Только Что осмотрен, Сухих Крепитаций нет",
+    ],
+)
+def test_new_patterns_keep_clinical_text(text: str) -> None:
+    assert mask_pii(text) == (text, {"pii_masked_count": 0, "pii_types": {}})
 
 
 def test_log_has_counters_without_plaintext(monkeypatch: pytest.MonkeyPatch) -> None:
