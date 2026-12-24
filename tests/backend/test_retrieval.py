@@ -20,6 +20,7 @@ from services.retrieval.app import main as retrieval_main
 from services.retrieval.app import store
 from services.retrieval.app.embeddings import EMBEDDING_DIM
 from shared.schemas import RetrievalRequest
+from shared.settings import settings
 
 _STEMS = ["лихорад", "кашел", "парацетамол", "пневмони"]
 CHUNKS = [
@@ -42,6 +43,13 @@ CHUNKS = [
         "text": "Парацетамол противопоказан при тяжёлой печёночной недостаточности.",
     },
 ]
+
+
+@pytest.fixture(autouse=True)
+def no_reranker(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Фильтры и порог проверяются на чистом RRF; reranker и минимум тесты включают сами."""
+    monkeypatch.setattr(settings, "reranker_enabled", False)
+    monkeypatch.setattr(settings, "retrieval_min_keep", 0)
 
 
 def _fake_dense(text: str) -> list[float]:
@@ -119,7 +127,10 @@ async def test_missing_collection(memory_client: AsyncQdrantClient, api: AsyncCl
     assert response.json()["chunks"] == []
     health = (await api.get("/health")).json()
     assert health["status"] == "ok"
-    assert health["checks"] == {"qdrant": True, "collection": False}
+    assert health["checks"]["qdrant"] is True
+    assert health["checks"]["collection"] is False
+    assert health["checks"]["reranker_enabled"] is False
+    assert isinstance(health["checks"]["reranker_loaded"], bool)
 
 
 async def test_unreachable_qdrant(api: AsyncClient, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -512,3 +523,77 @@ def test_load_chunks_rejects_missing_field(tmp_path: Path) -> None:
     path.write_text('{"id": "a", "source": "s"}\n', encoding="utf-8")
     with pytest.raises(ValueError, match="text"):
         load_chunks(path)
+
+
+def test_min_keep_retains_top_ranks_below_cutoff(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(settings, "retrieval_min_keep", 3)
+    points = _points(1.0, 0.3, 0.2, 0.1)
+    assert _kept_scores(points, min_score_ratio=0.55) == [1.0, 0.3, 0.2]
+    assert _kept_scores(points, min_score_ratio=0.55, top_k=2) == [1.0, 0.3]
+    assert _kept_scores(points, min_score_ratio=0.0) == [1.0, 0.3, 0.2, 0.1]
+    # Абсолютный floor сильнее минимума.
+    assert _kept_scores(points, min_score_ratio=0.55, min_abs_score=0.25) == [1.0, 0.3]
+
+
+def test_min_keep_applies_after_filters(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(settings, "retrieval_min_keep", 3)
+    request = RetrievalRequest(query="кашель", exclude_source_terms=["дет"])
+    kept = retrieval_main.filter_points(_mixed_points(), request)
+    assert [p.payload["source"] for p in kept] == [_ADULT] * 3
+
+
+def test_reranker_disabled_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _must_not_run(*args: object) -> list[float]:
+        raise AssertionError("reranker выключен")
+
+    monkeypatch.setattr(retrieval_main, "rerank", _must_not_run)
+    assert type(settings).model_fields["reranker_enabled"].default is False
+    assert _kept_scores(_points(1.0, 0.7, 0.4), min_score_ratio=0.55) == [1.0, 0.7]
+
+
+def test_reranker_failure_falls_back_to_rrf(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _broken(*args: object) -> list[float]:
+        raise OSError("model is not available")
+
+    monkeypatch.setattr(settings, "reranker_enabled", True)
+    monkeypatch.setattr(retrieval_main, "rerank", _broken)
+    assert _kept_scores(_points(1.0, 0.7, 0.4), min_score_ratio=0.55) == [1.0, 0.7]
+
+
+def test_reranker_score_drives_threshold(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Порог — по rerank-score; min_abs_score (шкала RRF) игнорируется."""
+    monkeypatch.setattr(settings, "reranker_enabled", True)
+    monkeypatch.setattr(retrieval_main, "rerank", lambda query, texts: [0.01, 0.09, 0.05])
+    points = _points(1.0, 0.5, 0.3)
+    assert _kept_scores(points, min_score_ratio=0.4, min_abs_score=0.15) == [0.09, 0.05]
+    assert [p.score for p in points] == [1.0, 0.5, 0.3]  # исходные точки не меняются
+
+
+def test_reranker_candidates_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(settings, "reranker_enabled", True)
+    monkeypatch.setattr(settings, "reranker_candidates_limit", 2)
+    monkeypatch.setattr(retrieval_main, "rerank", lambda query, texts: [0.5] * len(texts))
+    assert len(_kept_scores(_points(1.0, 0.9, 0.8), top_k=1)) == 1
+    assert len(_kept_scores(_points(1.0, 0.9, 0.8), top_k=3)) == 3  # top_k больше лимита
+
+
+@pytest.mark.usefixtures("fake_dense")
+async def test_reranker_enabled_reorders(
+    memory_client: AsyncQdrantClient, api: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Настоящий cross-encoder: по RRF первым идёт кашель, по смыслу — пневмония."""
+    rows = [
+        ("cough", "Кашель у детей", "Кашель, кашель, кашель: у детей чаще вирусный."),
+        ("pneumonia", "Пневмония", "Пневмония: воспаление лёгких, лечение антибиотиками."),
+    ]
+    await store.ensure_collection(memory_client)
+    await store.upsert_chunks(
+        memory_client,
+        [{"id": i, "source": source, "text": text} for i, source, text in rows],
+    )
+    query = {"query": "какие антибиотики при воспалении лёгких, кашель", "min_score_ratio": 0.0}
+    rrf = (await api.post("/search", json=query)).json()["chunks"]
+    monkeypatch.setattr(settings, "reranker_enabled", True)
+    reranked = (await api.post("/search", json=query)).json()["chunks"]
+    assert rrf[0]["chunk_id"] == "cough"
+    assert reranked[0]["chunk_id"] == "pneumonia"

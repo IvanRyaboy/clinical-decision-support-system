@@ -34,6 +34,8 @@ DENSE_VECTOR = ""  # безымянный вектор коллекции
 SPARSE_VECTOR = "text"
 # Кандидатов берётся с запасом: часть отсеет exclude_source_terms ещё до порога.
 _OVERFETCH_FACTOR = 5
+# Reranker нужно не меньше reranker_candidates_limit кандидатов уже после фильтров.
+_RERANK_OVERFETCH_FACTOR = 8
 
 
 def make_client(timeout: float = 5) -> AsyncQdrantClient:
@@ -82,8 +84,9 @@ async def upsert_chunks(client: AsyncQdrantClient, chunks: list[dict[str, Any]])
 async def query_hybrid(
     client: AsyncQdrantClient, dense: list[float], sparse: SparseVector, top_k: int
 ) -> list[ScoredPoint]:
-    """До top_k * _OVERFETCH_FACTOR кандидатов по убыванию score; до top_k режет вызывающий."""
-    limit = top_k * _OVERFETCH_FACTOR
+    """До top_k * overfetch кандидатов по убыванию score; до top_k режет вызывающий."""
+    factor = _RERANK_OVERFETCH_FACTOR if settings.reranker_enabled else _OVERFETCH_FACTOR
+    limit = top_k * factor
     prefetch = [Prefetch(query=dense, using=DENSE_VECTOR, limit=limit)]
     if sparse.indices:  # запрос из одних стоп-слов даёт пустой sparse-вектор
         prefetch.append(Prefetch(query=sparse, using=SPARSE_VECTOR, limit=limit))

@@ -1,5 +1,6 @@
 from typing import Literal
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -35,6 +36,13 @@ class Settings(BaseSettings):
     retrieval_unknown_age_score_threshold: float = 0.5
     # Маскирование PII в gateway перед extraction (облачная LLM). false — только на синтетике.
     pii_masking_enabled: bool = True
+    # Столько лучших по RRF чанков (после фильтров) остаётся и ниже relative-порога. 0 — отключено.
+    retrieval_min_keep: int = Field(default=3, ge=0)
+    # Cross-encoder в retrieval: порог считается по rerank-score. false — порог по RRF.
+    # Выключен: на синтетическом корпусе ухудшает выдачу (README, «Ограничения фазы 12»).
+    reranker_enabled: bool = False
+    # Сколько кандидатов после фильтров подаётся в cross-encoder.
+    reranker_candidates_limit: int = Field(default=20, ge=1)
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 

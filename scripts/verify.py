@@ -492,6 +492,27 @@ def check_retrieval() -> None:
     assert "лихорад" in top1, f"top-1 not fever-related: {chunks[0].get('source')}"
     ok(f"retrieval threshold: {len(chunks)} chunks, top-1 fever, no pediatric")
 
+    ranked_cases = [
+        ("парацетамол дозировка", ["adult", "both"], {"paracetamol-adult-001"}, 2),
+        ("лихорадка 38.5 у взрослого", ["adult", "both"], {"fever-adult-001"}, 3),
+        (
+            "АД 200/120, головная боль",
+            ["both", "adult"],
+            {"hypertensive-crisis-001", "htn-crisis-001"},
+            3,
+        ),
+    ]
+    with httpx.Client(timeout=60.0) as client:
+        for query, population, expected, depth in ranked_cases:
+            r = client.post(
+                f"{RETRIEVAL}/search",
+                json={"query": query, "top_k": 5, "include_population": population},
+            )
+            assert r.status_code == 200, f"search -> {r.status_code}: {r.text[:200]}"
+            ids = [c["chunk_id"] for c in r.json()["chunks"]]
+            assert expected & set(ids[:depth]), f"'{query}': {expected} not in top-{depth}: {ids}"
+    ok(f"retrieval ranking: {len(ranked_cases)} queries")
+
 
 def check_recommend_with_rag(token: str | None) -> None:
     print("=== 12. Recommend with RAG ===")
@@ -1152,6 +1173,11 @@ def check_patient_context(token: str | None) -> None:
             assert event.get("actor_id") == expected_actor, event
         guard = "401 without auth, " if auth_required() else ""
         ok(f"/events: {guard}filtered by actor_id")
+
+        # 14.44: тема не из доминирующей не отсекается порогом (RETRIEVAL_MIN_KEEP).
+        ids = found_ids("пневмония, кашель, температура 38.5", ["adult", "both"])
+        assert any("pneumonia" in cid for cid in ids), f"pneumonia not in top-5: {ids}"
+        ok("retrieval: pneumonia in top-5 for adult query")
 
 
 def check_pii_masking(token: str | None) -> None:

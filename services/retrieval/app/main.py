@@ -7,9 +7,11 @@ from fastapi import FastAPI
 from qdrant_client.models import ScoredPoint
 
 from services.retrieval.app.embeddings import warmup
+from services.retrieval.app.reranker import is_reranker_loaded, rerank
 from services.retrieval.app.store import COLLECTION, hybrid_search, make_client
 from shared.logging import RequestLoggingMiddleware, configure_logging
 from shared.schemas import HealthStatus, RetrievalChunk, RetrievalRequest, RetrievalResult
+from shared.settings import settings
 
 SERVICE = "retrieval"
 # Короткий таймаут только для /health: индикатор status-панели должен краснеть быстро.
@@ -58,17 +60,18 @@ async def health() -> HealthStatus:
     except Exception as exc:  # noqa: BLE001 — /health: любой сбой Qdrant → degraded
         log.warning("qdrant_unreachable", error=repr(exc)[:300])
     status = "ok" if checks["qdrant"] else "degraded"
+    # Только состояние кэша: загрузка модели в /health не запускается и на status не влияет.
+    checks["reranker_enabled"] = settings.reranker_enabled
+    checks["reranker_loaded"] = is_reranker_loaded()
     return HealthStatus(service=SERVICE, status=status, checks=checks)
 
 
-def filter_points(points: list[ScoredPoint], req: RetrievalRequest) -> list[ScoredPoint]:
-    """population → исключение по терминам → порог релевантности → top_k.
-
-    points отсортированы по убыванию score. Порог считается от лучшего из оставшихся:
-    иначе исключённый чанк задаёт cutoff и вытесняет релевантные.
-    """
+def _apply_filters(
+    points: list[ScoredPoint], req: RetrievalRequest
+) -> tuple[list[ScoredPoint], dict[str, int]]:
+    """population → исключение по терминам. Вторым значением — счётчики этапов для лога."""
     if not points:
-        return []
+        return [], {}
     total_before = len(points)
 
     if req.include_population:
@@ -81,7 +84,7 @@ def filter_points(points: list[ScoredPoint], req: RetrievalRequest) -> list[Scor
                 total_before=total_before,
                 include_population=req.include_population,
             )
-            return []
+            return [], {}
     after_population = len(points)
 
     terms = [t.lower() for t in req.exclude_source_terms if t.strip()]
@@ -101,7 +104,7 @@ def filter_points(points: list[ScoredPoint], req: RetrievalRequest) -> list[Scor
                 total_before=total_before,
                 exclude_terms=req.exclude_source_terms,
             )
-            return []
+            return [], {}
     after_source_exclude = len(points)
 
     text_terms = [t.lower() for t in req.exclude_text_terms if t.strip()]
@@ -120,29 +123,71 @@ def filter_points(points: list[ScoredPoint], req: RetrievalRequest) -> list[Scor
                 top_k=req.top_k,
                 exclude_text_terms=req.exclude_text_terms,
             )
-            return []
+            return [], {}
+
+    return points, {
+        "total_before": total_before,
+        "after_population": after_population,
+        "after_exclude": after_source_exclude,
+        "after_text_exclude": len(points),
+    }
+
+
+def _rerank_points(points: list[ScoredPoint], req: RetrievalRequest) -> list[ScoredPoint] | None:
+    """Первые N кандидатов с rerank-score вместо RRF, по убыванию; None — модель не сработала."""
+    candidates = points[: max(settings.reranker_candidates_limit, req.top_k)]
+    try:
+        scores = rerank(req.query, [(p.payload or {}).get("text", "") for p in candidates])
+    except Exception as exc:  # noqa: BLE001 — без модели лучше выдача по RRF, чем пустая
+        log.warning("rerank_failed", error=repr(exc)[:300])
+        return None
+    scored = [p.model_copy(update={"score": s}) for p, s in zip(candidates, scores, strict=True)]
+    return sorted(scored, key=lambda p: p.score, reverse=True)
+
+
+def filter_points(points: list[ScoredPoint], req: RetrievalRequest) -> list[ScoredPoint]:
+    """Фильтры → rerank (если включён) → относительный порог (и минимум по RRF) → top_k.
+
+    points отсортированы по убыванию RRF-score. Порог считается от лучшего из оставшихся:
+    иначе исключённый чанк задаёт cutoff и вытесняет релевантные. После rerank в score
+    возвращаемых точек лежит rerank-score, и min_abs_score (шкала RRF) не применяется.
+    """
+    points, stages = _apply_filters(points, req)
+    if not points:
+        return []
+    after_filters = len(points)
+    top_rrf_score = float(points[0].score)
+
+    reranked = _rerank_points(points, req) if settings.reranker_enabled else None
+    min_abs_score = req.min_abs_score
+    if reranked is not None:
+        points, min_abs_score = reranked, 0.0
 
     top_score = float(points[0].score)
     if top_score <= 0:
         return []
-    cutoff = top_score * req.min_score_ratio
-    if req.min_abs_score > 0:
-        cutoff = max(cutoff, req.min_abs_score)
-    kept = [p for p in points if float(p.score) >= cutoff][: req.top_k]
+    cutoff = max(top_score * req.min_score_ratio, min_abs_score)
+    above_cutoff = sum(float(p.score) >= cutoff for p in points)
+    # Минимум только для RRF: доминирующая тема не должна вытеснять остальные жалобы.
+    min_keep = 0 if reranked is not None else settings.retrieval_min_keep
+    floor = sum(float(p.score) >= min_abs_score for p in points[:min_keep])
+    kept = points[: min(max(above_cutoff, floor), req.top_k)]
     # top-1 остаётся (если прошёл abs), чтобы валидный запрос не давал пустой результат.
-    if not kept and (req.min_abs_score == 0 or top_score >= req.min_abs_score):
+    if not kept and top_score >= min_abs_score:
         kept = [points[0]]
 
     log.info(
         "retrieval_results",
-        total_before=total_before,
-        after_population=after_population,
-        after_exclude=after_source_exclude,
-        after_text_exclude=len(points),
-        after_threshold=len(kept),
-        top_score=round(top_score, 4),
+        **stages,
+        after_filters=after_filters,
+        reranker_enabled=settings.reranker_enabled,
+        reranked=reranked is not None,
+        top_rrf_score=round(top_rrf_score, 4),
+        top_rerank_score=round(top_score, 4) if reranked is not None else None,
         cutoff=round(cutoff, 4),
-        abs_min=req.min_abs_score,
+        abs_min=min_abs_score,
+        final_chunks=len(kept),
+        kept_below_cutoff=sum(float(p.score) < cutoff for p in kept),
         exclude_terms=req.exclude_source_terms,
         exclude_text_terms=req.exclude_text_terms,
         include_population=req.include_population,
@@ -161,7 +206,8 @@ async def search(req: RetrievalRequest) -> RetrievalResult:
         finally:
             await client.close()
         chunks = []
-        for point in filter_points(points, req):
+        # Cross-encoder считает на CPU секунды — не в event loop.
+        for point in await asyncio.to_thread(filter_points, points, req):
             payload = point.payload or {}
             chunks.append(
                 RetrievalChunk(

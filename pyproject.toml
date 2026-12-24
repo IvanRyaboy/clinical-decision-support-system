@@ -26,7 +26,8 @@ dependencies = [
     # extra fastembed — sparse BM25 (Qdrant/bm25) для гибридного поиска.
     "qdrant-client[fastembed]>=1.12",
     # Нужен только retrieval, но образ общий на все сервисы. torch (CPU) ставится в Dockerfile.
-    "sentence-transformers>=3.2",
+    # >=4.0: CrossEncoder.predict(activation_fn=...) в reranker.
+    "sentence-transformers>=4.0",
     "fhir.resources>=8.0",
     "langgraph>=0.6",
     "langchain>=0.3.5",

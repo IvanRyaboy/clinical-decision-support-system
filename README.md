@@ -382,17 +382,63 @@ docker compose run --rm retrieval python scripts/ingest_guidelines.py
 - **Sparse:** fastembed BM25 `Qdrant/bm25` с русским стеммингом; IDF считает Qdrant.
 - **Fusion:** RRF (Qdrant Query API). `score` — ранговый, это не вероятность и не степень
   релевантности.
-- **Порядок фильтрации:** из Qdrant берётся `top_k * 5` кандидатов (prefetch обеих ветвей и
-  итоговый limit) → `include_population` → `exclude_source_terms` → `exclude_text_terms` →
-  порог релевантности →
+- **Порядок фильтрации:** из Qdrant берётся `top_k * 5` кандидатов (`top_k * 8` при
+  `RERANKER_ENABLED=true`; prefetch обеих ветвей и итоговый limit) → `include_population` →
+  `exclude_source_terms` → `exclude_text_terms` → reranker (если включён) → порог релевантности →
   не больше `top_k`.
-- **Reranker** не используется; добавим, если порога релевантности (ниже) не хватит.
+- **Reranker:** cross-encoder, по умолчанию выключен, см. следующий раздел.
 - Модели кэшируются в томе `hf_cache`. Первый старт retrieval скачивает их (нужен интернет);
   до конца загрузки (`"event": "models_loaded"` в логах) поиск может не уложиться в таймаут
   gateway, и ответ придёт без источников.
 - `torch` ставится в образ в CPU-сборке (см. `Dockerfile`).
 
+### Минимум по RRF (фаза 12)
+
+Порог считается от лучшего чанка, и доминирующая тема отсекала остальные: «пневмония, кашель,
+температура 38.5» у взрослого возвращала только лихорадку. Теперь `RETRIEVAL_MIN_KEEP` (default `3`)
+лучших по RRF чанков после фильтров остаются и ниже порога. `top_k` и `min_abs_score` по-прежнему
+ограничивают выдачу; `0` отключает минимум. В логах — `kept_below_cutoff`.
+
+- Цена: на 12 пробных запросах стало 36 чанков вместо 27. Среди добавленных есть посторонние
+  (например, астма в запросе про дозировку парацетамола).
+- Это не решает случай, когда релевантный чанк стоит ниже третьего места.
+- При неизвестном возрасте выдача меньше 2 чанков стала редкой: повторный поиск запускается в
+  основном по порогу score.
+- Добор источников правил (10f) и фактов (10i) остаётся.
+
+### Cross-encoder reranker (фаза 12, по умолчанию выключен)
+
+`RERANKER_ENABLED=false`. Включать только для экспериментов: см. ограничения ниже.
+
+- Модель: `cross-encoder/mmarco-mMiniLMv2-L12-H384-v1` (~470 МБ на диске, multilingual, русский).
+- До 20 кандидатов после фильтров (`RERANKER_CANDIDATES_LIMIT`, но не меньше `top_k`) оцениваются
+  парами `(query, text)`; дальше относительный порог `min_score_ratio` и `top_k`.
+- `RetrievalChunk.score` — rerank-score после sigmoid, `[0, 1]`. Сигмоида задана явно: на сырых
+  логитах с отрицательными значениями порог `top_score * ratio` не работает.
+- `min_abs_score` при работающем reranker игнорируется (его шкала — RRF).
+- При `false` порог и `score` — по RRF. Если включённая модель не загрузилась, запрос тоже
+  обслуживается по RRF (лог `rerank_failed`). Минимум по RRF при работающем reranker не действует.
+- Модель грузится при первом `/search`, `/health` её не загружает (`checks.reranker_loaded`).
+  С пустым томом `hf_cache` первый запрос ждёт скачивания (минуты), и gateway (таймаут 15 с)
+  ответит без источников. С моделью в кэше первый запрос после пересоздания контейнера — около 11 с.
+- Латентность на CPU в Docker: 1–3 с на запрос с 19 кандидатами. Gateway делает до нескольких
+  вызовов retrieval на одну рекомендацию.
+
+#### Ограничения фазы 12 (reranker включён, синтетический корпус)
+
+- **Gap по пневмонии не закрыт.** «пневмония, кашель, температура 38.5» (взрослый):
+  `pneumonia-hosp-001` третий и по RRF, и после rerank, но его score 0.01 против 0.13 у лихорадки,
+  и порог 0.40 его отсекает. В выдаче остаётся один `fever-adult-001`.
+- **Порог 0.5 для неизвестного возраста** (`RETRIEVAL_UNKNOWN_AGE_SCORE_THRESHOLD`) подобран под
+  RRF. На длинном запросе gateway (текст + сущности + explanation) посторонний чанк получает до
+  0.99, расширения на взрослых не происходит, и гипертонический криз остаётся без своего источника.
+  Шаг `verify.py` 14.15 с включённым reranker падает.
+- Оценки cross-encoder сильно разнесены: относительный порог часто оставляет один чанк.
+
 ### Порог релевантности
+
+Описание ниже относится к RRF-score (режим по умолчанию); `min_score_ratio`,
+`exclude_source_terms` и `exclude_text_terms` действуют в обоих режимах.
 
 - `min_score_ratio`: `cutoff = top_score * ratio`, где `top_score` — лучший из оставшихся после
   `exclude_source_terms`. Default `0.55` действует для прямого `/search`;
@@ -412,8 +458,8 @@ docker compose run --rm retrieval python scripts/ingest_guidelines.py
   шкал (см. «Защита от LLM-вычисления шкал»). Если исключено всё, в логах
   `"event": "retrieval_all_excluded_by_text"`.
 - Как подобрать: смотрите `"event": "retrieval_results"` в логах retrieval (`total_before`,
-  `after_population`, `after_exclude`, `after_text_exclude`, `after_threshold`, `top_score`, `cutoff`,
-  `exclude_terms`, `exclude_text_terms`, `include_population`) на 5–10 запросах. Если всё отсеял
+  `after_population`, `after_exclude`, `after_text_exclude`, `after_filters`, `reranker_enabled`,
+  `reranked`, `top_rrf_score`, `top_rerank_score`, `cutoff`, `final_chunks`, `kept_below_cutoff`, `exclude_terms`, `exclude_text_terms`, `include_population`) на 5–10 запросах. Если всё отсеял
   population-фильтр — `"event": "retrieval_all_excluded_by_population"`.
 
 ### Pipeline
