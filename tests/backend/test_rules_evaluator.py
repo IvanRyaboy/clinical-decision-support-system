@@ -37,7 +37,6 @@ def test_fever_derived() -> None:
     hits, derived = evaluate(RULESET, [_fact("body_temperature", value=38.5)])
     assert any(fact.canonical_entity == "fever_present" for fact in derived)
     assert "fever-derived" in _ids(hits)
-    assert "fever-prolonged-info" in _ids(hits)
 
 
 def test_fever_derived_below_threshold() -> None:
@@ -50,6 +49,7 @@ def test_fever_cough_workup() -> None:
     hits, derived = evaluate(
         RULESET,
         [_fact("body_temperature", value=38.5), _fact("cough")],
+        patient_age=45,
     )
     assert any(fact.canonical_entity == "fever_present" for fact in derived)
     assert _ids(hits) == [
@@ -57,6 +57,46 @@ def test_fever_cough_workup() -> None:
         "fever-prolonged-info",
         "fever-cough-workup-info",
     ]
+
+
+def _fever_ids(patient_age: int | None) -> list[str]:
+    hits, _ = evaluate(RULESET, [_fact("body_temperature", value=38.5)], patient_age=patient_age)
+    return _ids(hits)
+
+
+def test_fever_prolonged_fires_adult() -> None:
+    assert _fever_ids(45) == ["fever-derived", "fever-prolonged-info"]
+
+
+def test_fever_prolonged_not_fires_child() -> None:
+    assert _fever_ids(10) == ["fever-derived", "fever-child-info"]
+
+
+def test_fever_prolonged_not_fires_age_none() -> None:
+    assert _fever_ids(None) == ["fever-derived"]
+
+
+def test_fever_child_info_fires_age_10() -> None:
+    hits, _ = evaluate(RULESET, [_fact("body_temperature", value=38.5)], patient_age=10)
+    hit = next(item for item in hits if item.rule_id == "fever-child-info")
+    assert hit.severity == "info"
+    assert "Кавасаки" in hit.explanation
+    assert hit.sources == ["Синтетическая сводка CDSS: Лихорадка у детей"]
+    assert "fever-prolonged-info" not in _ids(hits)
+
+
+def test_fever_child_info_not_fires_adult() -> None:
+    ids = _fever_ids(45)
+    assert "fever-child-info" not in ids
+    assert "fever-prolonged-info" in ids
+
+
+def test_fever_child_info_age_18_boundary() -> None:
+    assert _fever_ids(18) == ["fever-derived", "fever-prolonged-info"]
+
+
+def test_fever_child_info_age_17() -> None:
+    assert _fever_ids(17) == ["fever-derived", "fever-child-info"]
 
 
 def test_hypoxia_hospitalization() -> None:
@@ -303,8 +343,8 @@ def test_urgency_single_bp_supporting_facts_deduped() -> None:
 
 
 def test_ruleset_version_updated() -> None:
-    assert RULESET.ruleset_version == "0.9.5"
-    assert len(RULESET.rules) == 17
+    assert RULESET.ruleset_version == "0.9.6"
+    assert len(RULESET.rules) == 18
 
 
 def test_patient_age_pseudo_fact() -> None:

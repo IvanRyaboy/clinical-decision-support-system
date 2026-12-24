@@ -119,6 +119,14 @@ _RETRIEVAL_TOP_K = 5
 _RETRIEVAL_TIMEOUT = 15.0
 # Добор источника правила: нужен лучший чанк конкретного source, поэтому выдача шире обычной.
 _BACKFILL_TOP_K = 10
+# Добор по фактам: темы с отдельным источником в корпусе, canonical_entity → основа его названия.
+_FACT_SOURCE_STEMS = {
+    "cough": "кашел",
+    "dyspnea": "одышк",
+    "paracetamol": "парацетамол",
+    "ibuprofen": "ибупрофен",
+    "aspirin": "ацетилсалицил",
+}
 # Фаза 7.x. Score — RRF Qdrant (ранговый), поэтому только relative-порог, без абсолютного.
 _MIN_SCORE_RATIO = 0.40
 _MIN_ABS_SCORE = 0.0
@@ -521,6 +529,41 @@ async def _backfill_rule_sources(
     return result
 
 
+async def _backfill_fact_sources(
+    state: RecommendationState, chunks: list[dict], **filters: list[str]
+) -> list[dict]:
+    """Добавляет по чанку темам фактов (кашель, препараты), источника которых нет в выдаче.
+
+    У таких фактов может не быть своего правила, а общий запрос уходит в доминирующую тему.
+    Возрастные фильтры те же, что у основной выдачи; чанки со шкалами не добираются.
+    """
+    result = list(chunks)
+    filters = {**filters, "exclude_text_terms": list(_ADULT_SCORE_TEXT_TERMS)}
+    for fact in _clinical_facts(state):
+        stem = _FACT_SOURCE_STEMS.get(str(fact.get("canonical_entity")))
+        if stem is None or fact.get("assertion_status") == "absent":
+            continue
+        if any(stem in source.lower() for source in unique_sources(result)):
+            continue
+        found = await _call_retrieval(
+            str(fact.get("entity") or ""),
+            top_k=_BACKFILL_TOP_K,
+            min_score_ratio=0.0,
+            **filters,
+        )
+        match = next(
+            (c for c in _chunk_dicts(found) if stem in str(c.get("source")).lower()), None
+        )
+        if match is not None:
+            log.info(
+                "retrieval_fact_source_backfilled",
+                canonical_entity=fact.get("canonical_entity"),
+                chunk_id=match.get("chunk_id"),
+            )
+            result.append(match)
+    return result
+
+
 async def node_retrieve(state: RecommendationState) -> dict[str, Any]:
     query = build_retrieval_query(state)
     if not query:
@@ -589,6 +632,7 @@ async def node_retrieve(state: RecommendationState) -> dict[str, Any]:
 
     if first is not None:
         chunks = await _backfill_rule_sources(state, chunks, **filters)
+        chunks = await _backfill_fact_sources(state, chunks, **filters)
     if age is None and first is not None and len(chunks) < _MIN_CHUNKS_UNKNOWN_AGE:
         notes.append("age_unknown_few_sources")
 

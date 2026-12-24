@@ -3,7 +3,7 @@
 Шаги: health, auth, login, gateway /recommend, SSE-стрим, audit (цепочка хэшей),
 audit actor_id, identity (JWT), extraction (stub / llm), SSE streaming generate,
 retrieval (hybrid search), recommend с источниками (нужен выполненный ingest),
-rules DSL (derived facts, BP-операторы, count, 17 правил), patient context (FHIR Patient,
+rules DSL (derived facts, BP-операторы, count, 18 правил), patient context (FHIR Patient,
 CRB-65, age-aware retrieval, population-фильтр).
 Выход с кодом 1 при первой ошибке.
 
@@ -445,12 +445,12 @@ def check_rules_cases(token: str | None) -> None:
         assert health_body.get("status") == "ok", health_body
         checks = health_body.get("checks") or {}
         assert checks.get("ruleset_loaded") is True, checks
-        assert checks.get("rules_count") == 17, checks
+        assert checks.get("rules_count") == 18, checks
         listed = client.get("http://127.0.0.1:8002/rules")
         assert listed.status_code == 200, f"GET /rules -> {listed.status_code}: {listed.text[:200]}"
-        assert listed.json().get("ruleset_version") == "0.9.5", listed.json()
+        assert listed.json().get("ruleset_version") == "0.9.6", listed.json()
         rules = listed.json().get("rules") or []
-        assert len(rules) == 17, f"GET /rules: ожидалось 17 правил, получено {len(rules)}"
+        assert len(rules) == 18, f"GET /rules: ожидалось 18 правил, получено {len(rules)}"
 
         for text, expected_ids, expect_critical in cases:
             r = client.post(
@@ -842,6 +842,26 @@ def check_patient_context(token: str | None) -> None:
             ok("summary carries the text-age caveat")
         else:
             skipped("LLM не добавила оговорку о возрасте из текста (soft-prompt)")
+
+        # 14.25: у ребёнка с лихорадкой — детское правило, не взрослый FUO-алгоритм.
+        fever_query = "температура 38.5, кашель"
+        rule_ids = {h["rule_id"] for h in recommend(child, fever_query)["rule_hits"]}
+        assert {"fever-derived", "fever-child-info"} <= rule_ids, f"child fever: {rule_ids}"
+        assert "fever-prolonged-info" not in rule_ids, f"adult FUO rule fired for child: {rule_ids}"
+        ok("child fever: fever-child-info fires, fever-prolonged-info not")
+
+        # 14.26: у взрослого — наоборот.
+        rule_ids = {h["rule_id"] for h in recommend(PATIENT_ID, fever_query)["rule_hits"]}
+        assert "fever-prolonged-info" in rule_ids, f"adult fever: {rule_ids}"
+        assert "fever-child-info" not in rule_ids, f"child rule fired for adult: {rule_ids}"
+        ok("adult fever: fever-prolonged-info fires, fever-child-info not")
+
+        # 14.27: у fever-child-info есть источник в выдаче.
+        body = recommend(child, fever_query)
+        assert "Синтетическая сводка CDSS: Лихорадка у детей" in body["sources"], body["sources"]
+        missing = last_recommendation_payload(child)["rules_with_missing_sources"]
+        assert "fever-child-info" not in missing, f"fever-child-info missing source: {missing}"
+        ok("fever-child-info has source in retrieved (fever-child-001)")
 
 
 def main() -> int:

@@ -242,6 +242,14 @@ docker compose run --rm retrieval python scripts/ingest_guidelines.py
 - `fever-child-001` («Лихорадка у детей») — тактика по возрасту и красные флаги; детский источник
   для `fever-derived`.
 
+**Добор по фактам (v0.9.5).** У кашля или препарата может не быть своего правила, а запрос уходит в
+доминирующую тему: у ребёнка с «температура 38.5, кашель, парацетамол» не находились чанки ни про
+кашель, ни про парацетамол. После добора по правилам gateway проверяет неотрицаемые факты `cough`,
+`dyspnea`, `paracetamol`, `ibuprofen`, `aspirin`: если среди `source` нет соответствующей темы,
+делается поиск по названию сущности (`top_k=10`, `min_score_ratio=0`) и добавляется один чанк этой
+темы (лог `retrieval_fact_source_backfilled`). Возрастные фильтры те же; чанки со шкалами не
+добираются.
+
 ### Unknown-age fallback
 
 - При `patient_age` = None первая попытка — `include_population=["both"]`.
@@ -378,7 +386,8 @@ Invoke-RestMethod -Method Post http://127.0.0.1:8003/search -ContentType 'applic
 | `ibuprofen-gi-critical` | critical | ибупрофен + ЖКТ-кровотечение | Ибупрофен (взрослые); Ибупрофен (дети) |
 | `hypoxia-hospitalization` | critical | SpO2 < 93% | Одышка |
 | `fever-derived` | info | `body_temperature` ≥ 38.0 → `fever_present` | Лихорадка у взрослых; Лихорадка у детей |
-| `fever-prolonged-info` | info | `fever_present` | Лихорадка у взрослых |
+| `fever-prolonged-info` | info | `fever_present` + `patient_age` ≥ 18, priority 20 | Лихорадка у взрослых |
+| `fever-child-info` | info | `fever_present` + `patient_age` < 18, priority 20 | Лихорадка у детей |
 | `uri-no-antibiotics-warning` | warning | ОРВИ + антибиотик | Антибиотики при ОРВИ |
 | `pneumonia-antibiotics-info` | info | диагноз пневмония | Внебольничная пневмония; Пневмония (дети) |
 | `fever-cough-workup-info` | info | `fever_present` + кашель | Кашель у взрослых; Кашель у детей; Внебольничная пневмония; Пневмония (дети) |
@@ -392,7 +401,16 @@ Invoke-RestMethod -Method Post http://127.0.0.1:8003/search -ContentType 'applic
 | `pneumonia-crb65-score-1` | warning | пневмония + возраст ≥ 18 + ровно 1 компонент CRB-65, priority 12 | Внебольничная пневмония |
 | `pneumonia-crb65-score-2-plus` | critical | пневмония + возраст ≥ 18 + 2 и более компонентов CRB-65, priority 5 | Внебольничная пневмония |
 
-Всего 17 правил, `ruleset_version` 0.9.5.
+Всего 18 правил, `ruleset_version` 0.9.6.
+
+Правила о тактике при лихорадке разделены по возрасту:
+
+- `fever-prolonged-info` — взрослый алгоритм лихорадки неясного генеза (> 3 недель), только при
+  `patient_age` ≥ 18.
+- `fever-child-info` — при `patient_age` < 18: до 3 месяцев — срочная госпитализация; 3–36 месяцев
+  и ≥ 39.0 °C без очага — ОАМ и посев крови; ≥ 5 дней — исключить болезнь Кавасаки.
+- При `patient_age` = None не срабатывает ни одно из них (оба требуют возраста); `fever-derived`
+  от возраста не зависит.
 
 `sources` — точные `source`-строки корпуса. У правил, не зависящих от возраста, перечислены оба
 варианта; пациенту достаётся тот, что прошёл фильтр `population`.
@@ -405,7 +423,7 @@ Invoke-RestMethod -Method Post http://127.0.0.1:8003/search -ContentType 'applic
   при подозрении на пневмонию оценить тяжесть по валидной для возраста шкале и обсудить с врачом
   показания к госпитализации.»
 
-Проверка: `GET http://127.0.0.1:8002/health` (`ruleset_loaded`, `rules_count=17`), `GET http://127.0.0.1:8002/rules`. Если rules-сервис недоступен, `/recommend` отвечает 200 с пустыми `rule_hits`.
+Проверка: `GET http://127.0.0.1:8002/health` (`ruleset_loaded`, `rules_count=18`), `GET http://127.0.0.1:8002/rules`. Если rules-сервис недоступен, `/recommend` отвечает 200 с пустыми `rule_hits`.
 
 ### DSL count
 
@@ -469,7 +487,7 @@ Invoke-RestMethod -Method Post http://127.0.0.1:8003/search -ContentType 'applic
 - Multi-BP: условия сопоставляются с фактами независимо. При двух измерениях АД в одном тексте возможно двойное срабатывание `hypertensive-crisis` + `hypertensive-urgency`: пороги warning набираются из разных измерений, а криз по одному измерению не подавляет warning по другому. Нужен same-fact grouping в evaluator — фаза 9.x.
 - `_render_explanation` берёт `{value}` и `{entity}` из `matched[0]` — первого факта, найденного по `all`. Для правил, где триггеры в `any`, а в `all` только ограничители (guards), в текст может попасть значение guard вместо триггера (`hypertensive-urgency` на «АД 120/80, повторно АД 170/95» показывал 120/80). С ruleset 0.8.4 `{value}` из `hypertensive-urgency` убран. Для других правил такого вида решение отложено до фазы 9.x (same-fact grouping или rule-level `render_value_from`). У `hypertensive-crisis` (только `any`) `{value}` — значение факта по первому сработавшему условию.
 - `supporting_facts` и `trace.matched_facts` дедуплицируются по `(entity, canonical_entity, value, unit, assertion_status, evidence_quote)`: факт, прошедший несколько условий, указывается один раз.
-- Многошаговый forward chaining (> 1 прохода) не реализован. Для текущих 17 правил достаточно; при росте — durable_rules/Drools.
+- Многошаговый forward chaining (> 1 прохода) не реализован. Для текущих 18 правил достаточно; при росте — durable_rules/Drools.
 - Шкала CRB-65 в фазе 8 отсутствовала; полная версия добавлена в фазе 10b (см. «CRB-65 полный»).
 - Правила опираются на `canonical_entity`, не на SNOMED/LOINC/RxNorm. Терминологический grounding — фаза 10.
 - Отдельного UI-экрана «Правила» нет: hits видны в RecommendPanel в ответе `/recommend` и в SSE `done.hits`.
@@ -548,8 +566,7 @@ Invoke-RestMethod -Method Post http://127.0.0.1:8003/search -ContentType 'applic
 - System prompt требует цитировать для правила именно `rule_hit.sources`.
 - Диагностика `rules_with_missing_sources` в audit: правила, ни одного источника которых нет в
   retrieved (warning `rule_source_not_retrieved`). Ответ не блокируется. Это сигнал о пробеле
-  retrieval или корпуса, а не о неверной цитате: у ребёнка с лихорадкой там остаётся
-  `fever-prolonged-info` — его источник только взрослый.
+  retrieval или корпуса, а не о неверной цитате.
 - Soft-prompt не даёт гарантии: модель всё ещё может приписать вывод не тому источнику. Post-gen
   filter с заменой на template отложен.
 
@@ -632,7 +649,7 @@ Invoke-RestMethod -Method Post http://127.0.0.1:8003/search -ContentType 'applic
 
 ### Ограничения фазы 10e
 
-- Pediatric PEWS / pediatric CRB не реализованы (отдельная фаза 10g, если педиатрия в целевой
+- Pediatric PEWS / pediatric CRB не реализованы (отдельная фаза 10h/11, если педиатрия в целевой
   аудитории).
 - Атрибуция источников — soft-prompt, не гарантия; post-gen filter отложен.
 - «Около 5 лет», «5-6 лет», «до года» могут извлекаться неточно (зависит от LLM). Тестами
@@ -645,14 +662,25 @@ Invoke-RestMethod -Method Post http://127.0.0.1:8003/search -ContentType 'applic
 ### Ограничения фазы 10f
 
 - Детский источник для `fever-derived` описывает общий симптом, а не оценку тяжести: педиатрические
-  шкалы (Yale Observation Scale, PEWS) не реализованы — фаза 10g.
-- `fever-prolonged-info` («лихорадка > 3 недель») срабатывает и у детей, а источник у него только
-  взрослый: у ребёнка правило всегда в `rules_with_missing_sources`.
-- Добор работает только по источникам сработавших правил. Тема без собственного правила (кашель
-  или парацетамол у ребёнка с лихорадкой) по-прежнему может не попасть в retrieved.
+  шкалы (Yale Observation Scale, PEWS) не реализованы — фаза 10h/11.
+- Срабатывание `fever-prolonged-info` у детей и пропуск тем без своего правила (кашель,
+  парацетамол) исправлены в v0.9.5.
 - Прямой `/search` по «пневмония, кашель, температура 38.5» с порогом 0.40 и 0.55 чанк пневмонии
   не возвращает (по ранжированию он третий); добор работает только в gateway.
 - Оговорка о возрасте из текста — soft-prompt, не гарантия.
+
+### Ограничения фазы 10g
+
+- `fever-child-info` общее для всех детских возрастов: длительность лихорадки из текста не
+  извлекается, поэтому «≥ 5 дней» (Кавасаки) и возрастные пороги оценивает врач. LLM может
+  неверно истолковать отсутствие длительности как неприменимость критерия. Извлечение
+  длительности — фаза 10h.
+- Болезнь Кавасаки есть только в тексте правила: в `fever-child-001` её нет, хотя LLM ссылается для
+  неё на «Лихорадка у детей». Дополнить чанк и повторить ingest — фаза 10h.
+- Добор по фактам покрывает только `cough`, `dyspnea`, `paracetamol`, `ibuprofen`, `aspirin`.
+  Другие факты без правил (например, боль в груди или диагноз ОРВИ) зависят от основного запроса.
+- `aspirin-reye-info` срабатывает и у взрослых («противопоказан детям до 15 лет»). Гейт по
+  возрасту или переформулировка — фаза 10h.
 
 ## Authentication (phase 6b)
 
@@ -803,6 +831,8 @@ Docker Desktop на Windows пробрасывает порты только н�
   `RuleHit.sources`, soft-prompt атрибуции и диагностика `rules_with_missing_sources`.
 - v0.9.4 — фаза 10f: `sources` правил совпадают с корпусом (без алиасов), добор источника
   сработавшего правила, `fever-child-001` (25 чанков), пометка возраста из текста; ruleset 0.9.5.
+- v0.9.5 — фаза 10g: `fever-prolonged-info` только для взрослых, новое `fever-child-info`, добор
+  источников по фактам; 18 правил, ruleset 0.9.6.
 
 ## Структура проекта
 

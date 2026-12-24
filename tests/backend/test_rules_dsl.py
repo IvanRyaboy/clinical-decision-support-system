@@ -106,9 +106,9 @@ def test_duplicate_rule_ids_raise_runtime_error(tmp_path: Path) -> None:
 
 def test_load_real_ruleset() -> None:
     ruleset = load_ruleset(str(RULESET_PATH))
-    assert ruleset.ruleset_version == "0.9.5"
-    assert len(ruleset.rules) == 17
-    assert len({rule.id for rule in ruleset.rules}) == 17
+    assert ruleset.ruleset_version == "0.9.6"
+    assert len(ruleset.rules) == 18
+    assert len({rule.id for rule in ruleset.rules}) == 18
     priorities = {rule.id: rule.priority for rule in ruleset.rules}
     assert priorities["hypertensive-crisis"] == 0
     assert priorities["hypertensive-urgency"] == 15

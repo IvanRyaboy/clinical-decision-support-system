@@ -727,6 +727,8 @@ def _mock_search(
     birth_date: str | None = None,
 ) -> list[dict[str, Any]]:
     """Разные ответы на первый и расширенный /search; возвращает тела запросов."""
+    # Факт без темы в корпусе: добор по фактам не добавляет запросов и тестируется отдельно.
+    monkeypatch.setattr(f"{__name__}.EXTRACT_FACTS", EXTRACT_FACTS[1:])
     patient = _fhir_patient(birth_date) if birth_date else {"resourceType": "Patient"}
     _set_patient(monkeypatch, _FakeResponse(patient))
     mocked_post = httpx.AsyncClient.post
@@ -1154,6 +1156,74 @@ async def test_unavailable_rule_source_stays_missing(
     assert [c["chunk_id"] for c in (await _snapshot())["retrieved"]] == ["a", "b"]
     payload = sent["event"]["payload"]
     assert payload["rules_with_missing_sources"] == ["pneumonia-antibiotics-info"]
+
+
+def _set_topic_facts(monkeypatch: pytest.MonkeyPatch, *facts: tuple[str, str, str]) -> None:
+    monkeypatch.setattr(f"{__name__}.EXTRACT_FACTS", [
+        {"entity": entity, "canonical_entity": canonical, "assertion_status": status,
+         "confidence": 0.9}
+        for entity, canonical, status in facts
+    ])
+
+
+async def test_fact_backfill_adds_topics_without_rule(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(settings, "generate_mode", "template")
+    requests = _mock_search(
+        monkeypatch,
+        [("fever-1", 1.0), ("fever-2", 0.6)],
+        [("Кашель у детей", 0.3), ("Парацетамол (дети)", 0.2)],
+        birth_date=f"{date.today().year - 10}-01-01",
+    )
+    _set_topic_facts(
+        monkeypatch,
+        ("температура тела", "body_temperature", "present"),
+        ("кашель", "cough", "present"),
+        ("парацетамол", "paracetamol", "present"),
+    )
+    await _recommend(client)
+
+    assert [c["chunk_id"] for c in (await _snapshot())["retrieved"]] == [
+        "fever-1", "fever-2", "Кашель у детей", "Парацетамол (дети)",
+    ]
+    main_search, *backfills = requests
+    assert [r["query"] for r in backfills] == ["кашель", "парацетамол"]
+    for backfill in backfills:
+        assert (backfill["min_score_ratio"], backfill["top_k"]) == (0.0, 10)
+        for key in ("include_population", "exclude_source_terms"):
+            assert backfill[key] == main_search[key]
+        assert "CRB-65" in backfill["exclude_text_terms"]
+
+
+async def test_fact_backfill_skips_covered_absent_and_topicless(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(settings, "generate_mode", "template")
+    requests = _mock_search(
+        monkeypatch, [("Кашель у взрослых", 0.9), ("b", 0.7)], [], birth_date="1980-01-01"
+    )
+    _set_topic_facts(
+        monkeypatch,
+        ("кашель", "cough", "present"),
+        ("парацетамол", "paracetamol", "absent"),
+        ("температура тела", "body_temperature", "present"),
+    )
+    await _recommend(client)
+    assert len(requests) == 1
+
+
+async def test_fact_backfill_ignores_other_topics(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(settings, "generate_mode", "template")
+    requests = _mock_search(
+        monkeypatch, [("a", 0.9), ("b", 0.7)], [("other", 0.9)], birth_date="1980-01-01"
+    )
+    _set_topic_facts(monkeypatch, ("аспирин", "aspirin", "present"))
+    await _recommend(client)
+    assert len(requests) == 2
+    assert [c["chunk_id"] for c in (await _snapshot())["retrieved"]] == ["a", "b"]
 
 
 def _live_gateway_url() -> str:

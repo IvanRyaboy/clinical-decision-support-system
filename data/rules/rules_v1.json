@@ -1,5 +1,5 @@
 {
-  "ruleset_version": "0.9.5",
+  "ruleset_version": "0.9.6",
   "created_at": "2025-01-01",
   "description": "Синтетический базовый набор правил CDSS для dev/тестов",
   "rules": [
@@ -97,11 +97,26 @@
       "priority": 20,
       "when": {
         "all": [
-          {"fact": "fever_present", "op": "==", "value": true, "assertion_status": "present"}
+          {"fact": "fever_present", "op": "==", "value": true, "assertion_status": "present"},
+          {"fact": "patient_age", "op": ">=", "value": 18, "assertion_status": "present"}
         ]
       },
       "explanation": "Лихорадка выявлена. Если длительность > 3 недель без очага — обследование на инфекционный эндокардит, туберкулёз, онкологию и системные заболевания соединительной ткани.",
       "sources": ["Синтетическая сводка CDSS: Лихорадка у взрослых"]
+    },
+    {
+      "id": "fever-child-info",
+      "version": "1.0.0",
+      "severity": "info",
+      "priority": 20,
+      "when": {
+        "all": [
+          {"fact": "fever_present", "op": "==", "value": true, "assertion_status": "present"},
+          {"fact": "patient_age", "op": "<", "value": 18, "assertion_status": "present"}
+        ]
+      },
+      "explanation": "Лихорадка у ребёнка: у детей до 3 месяцев — показание к срочной госпитализации; у детей 3–36 месяцев при лихорадке ≥ 39.0 °C без очага — ОАМ, посев крови; при лихорадке ≥ 5 дней — исключить болезнь Кавасаки.",
+      "sources": ["Синтетическая сводка CDSS: Лихорадка у детей"]
     },
     {
       "id": "uri-no-antibiotics-warning",
