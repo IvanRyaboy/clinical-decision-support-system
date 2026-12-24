@@ -11,6 +11,7 @@ from fastapi.responses import JSONResponse
 from sse_starlette.sse import EventSourceResponse
 
 from services.gateway.app.graph import (
+    GraphContext,
     RecommendationState,
     graph,
     initial_state,
@@ -18,7 +19,7 @@ from services.gateway.app.graph import (
     unique_sources,
 )
 from services.gateway.app.pii import PIIMaskingError, mask_for_llm
-from shared.auth_dep import get_current_user
+from shared.auth_dep import get_current_user_with_token
 from shared.logging import RequestLoggingMiddleware, configure_logging
 from shared.schemas import (
     AuditEventIn,
@@ -165,13 +166,15 @@ async def health() -> HealthStatus:
 @app.post("/recommend", response_model=Recommendation)
 async def recommend(
     body: RecommendationRequest,
-    user: CurrentUser = Depends(get_current_user),  # noqa: B008 — FastAPI Depends
+    auth: tuple[CurrentUser, str | None] = Depends(get_current_user_with_token),
 ) -> Recommendation:
+    user, authorization = auth
     log.info("recommend", user_id=user.user_id)
     state_in = _masked_state(body, user)
     config = _thread_config(body.patient_id)
+    context = GraphContext(authorization=authorization)
     try:
-        final_state = await graph.ainvoke(state_in, config=config)
+        final_state = await graph.ainvoke(state_in, config=config, context=context)
     except (httpx.HTTPError, ValueError) as exc:
         raise HTTPException(502, f"Recommendation graph failed: {exc!r}") from exc
     recommendation = recommendation_from_state(final_state)
@@ -184,9 +187,10 @@ async def recommend(
 @app.post("/recommend/stream")
 async def recommend_stream(
     body: RecommendationRequest,
-    user: CurrentUser = Depends(get_current_user),  # noqa: B008 — FastAPI Depends
+    auth: tuple[CurrentUser, str | None] = Depends(get_current_user_with_token),
 ) -> EventSourceResponse:
     """SSE. Только POST: текст заметки не должен попадать в URL."""
+    user, authorization = auth
     log.info("recommend_stream", user_id=user.user_id)
     patient_id = body.patient_id
     actor_id = user.user_id
@@ -205,7 +209,10 @@ async def recommend_stream(
         try:
             yield _sse("step", {"node": "extract"})
             async for raw in graph.astream(
-                state_in, config=config, stream_mode=["updates", "custom"]
+                state_in,
+                config=config,
+                context=GraphContext(authorization=authorization),
+                stream_mode=["updates", "custom"],
             ):
                 unpacked = _unpack_stream_chunk(raw)
                 if unpacked is None:

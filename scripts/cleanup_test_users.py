@@ -1,10 +1,12 @@
 """Удаление тестовых пользователей identity. По умолчанию dry-run.
 
-    docker compose run --rm gateway python scripts/cleanup_test_users.py           # показать
-    docker compose run --rm gateway python scripts/cleanup_test_users.py --apply   # удалить
+    docker compose run --rm identity python scripts/cleanup_test_users.py                  # показать
+    docker compose run --rm identity python scripts/cleanup_test_users.py --apply          # удалить
+    docker compose run --rm identity python scripts/cleanup_test_users.py --prefix pytest-
 
-Тестовым считается email с префиксом smoke- или verify- (другие — через --prefix) И на тестовом
-домене: verify-ivanov@hospital.by под удаление не попадёт. События audit не трогаются.
+Тестовым считается email с тестовым префиксом И на тестовом домене: verify-ivanov@hospital.by под
+удаление не попадёт. --prefix и --domain (можно повторять) заменяют значения по умолчанию.
+События audit не трогаются.
 """
 
 from __future__ import annotations
@@ -25,15 +27,28 @@ DEFAULT_PREFIXES = ("smoke-", "verify-")
 TEST_DOMAINS = ("example.com", "test.com")
 
 
-def is_test_email(email: str, prefixes: Sequence[str] = DEFAULT_PREFIXES) -> bool:
+def is_test_email(
+    email: str,
+    prefixes: Sequence[str] = DEFAULT_PREFIXES,
+    domains: Sequence[str] = TEST_DOMAINS,
+) -> bool:
     local, _, domain = email.lower().rpartition("@")
-    return domain in TEST_DOMAINS and local.startswith(tuple(p.lower() for p in prefixes))
+    # Домен сравнивается целиком: example.com.by и sub.test.com не тестовые.
+    return domain in {d.lower() for d in domains} and local.startswith(
+        tuple(p.lower() for p in prefixes)
+    )
 
 
-async def cleanup(session: AsyncSession, prefixes: Sequence[str], *, apply: bool) -> list[str]:
+async def cleanup(
+    session: AsyncSession,
+    prefixes: Sequence[str],
+    *,
+    apply: bool,
+    domains: Sequence[str] = TEST_DOMAINS,
+) -> list[str]:
     """Email найденных тестовых пользователей; при apply они удаляются одной транзакцией."""
     rows = (await session.exec(select(AppUser.id, AppUser.email))).all()
-    found = {user_id: email for user_id, email in rows if is_test_email(email, prefixes)}
+    found = {user_id: email for user_id, email in rows if is_test_email(email, prefixes, domains)}
     if apply and found:
         ids = list(found)
         # Сначала роли: user_role ссылается на app_user.
@@ -43,34 +58,47 @@ async def cleanup(session: AsyncSession, prefixes: Sequence[str], *, apply: bool
     return sorted(found.values())
 
 
-def _prefix(value: str) -> str:
+def _non_empty(value: str) -> str:
     # Пустой префикс совпал бы со всеми адресами тестовых доменов.
     if not value.strip():
-        raise argparse.ArgumentTypeError("префикс не может быть пустым")
+        raise argparse.ArgumentTypeError("значение не может быть пустым")
     return value.strip()
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Очистка тестовых пользователей identity")
-    parser.add_argument("--apply", action="store_true", help="удалить (без флага — только список)")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--apply", action="store_true", help="удалить")
+    mode.add_argument("--dry-run", action="store_true", help="только список (по умолчанию)")
     parser.add_argument(
         "--prefix",
         action="append",
-        default=[],
-        type=_prefix,
-        help="дополнительный префикс email, например pytest- (можно повторять)",
+        type=_non_empty,
+        help=f"префикс email, можно повторять (по умолчанию: {', '.join(DEFAULT_PREFIXES)})",
     )
-    return parser.parse_args(argv)
+    parser.add_argument(
+        "--domain",
+        action="append",
+        type=_non_empty,
+        help=f"домен email, можно повторять (по умолчанию: {', '.join(TEST_DOMAINS)})",
+    )
+    args = parser.parse_args(argv)
+    # default= у action="append" дописывал бы значения к списку, а не заменял его.
+    args.prefix = args.prefix or list(DEFAULT_PREFIXES)
+    args.domain = args.domain or list(TEST_DOMAINS)
+    return args
 
 
 async def run(args: argparse.Namespace) -> None:
-    prefixes = [*DEFAULT_PREFIXES, *args.prefix]
     try:
         async with SessionLocal() as session:
-            emails = await cleanup(session, prefixes, apply=args.apply)
+            emails = await cleanup(session, args.prefix, apply=args.apply, domains=args.domain)
     finally:
         await engine.dispose()
-    print(f"found {len(emails)} test users (prefixes: {', '.join(prefixes)}):")
+    print(
+        f"found {len(emails)} test users "
+        f"(prefixes: {', '.join(args.prefix)}; domains: {', '.join(args.domain)}):"
+    )
     for email in emails:
         print(f"  {email}")
     if args.apply:

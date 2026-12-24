@@ -12,8 +12,10 @@ from fastapi import HTTPException
 from httpx import ASGITransport, AsyncClient
 from jose import jwt
 
+from services.ehr_connector.app import main as ehr
+from services.gateway.app.graph import graph
 from services.gateway.app.main import app as gateway_app
-from shared.auth_dep import get_current_user
+from shared.auth_dep import get_current_user, get_current_user_with_token
 from shared.schemas import CurrentUser
 from shared.settings import settings
 from tests.conftest import auth_headers, make_access_token
@@ -180,6 +182,49 @@ async def test_recommend_with_bearer_is_200(mock_upstreams: None) -> None:
     assert response.status_code == 200
     body = response.json()
     assert body["facts"]
+
+
+def test_get_current_user_with_token_keeps_raw_header() -> None:
+    header = f"Bearer {make_access_token('user-42', 'doc@clinic.test')}"
+    user, raw = get_current_user_with_token(authorization=header)
+    assert (user.user_id, raw) == ("user-42", header)
+
+
+@pytest.mark.parametrize("path", ["/recommend", "/recommend/stream"])
+async def test_gateway_forwards_authorization_to_ehr(
+    mock_upstreams: None, monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    """Запрос к настоящему ehr_connector: без токена врача он ответил бы 401."""
+    patients, default = ehr.load_registry(ehr.resolve_patients_path())
+    monkeypatch.setattr(ehr.app.state, "patients", patients, raising=False)
+    monkeypatch.setattr(ehr.app.state, "default_patient", default, raising=False)
+    mocked_get = httpx.AsyncClient.get
+    calls: list[tuple[Any, int]] = []
+
+    async def via_real_ehr(self: httpx.AsyncClient, url: Any, *args: Any, **kwargs: Any):
+        if isinstance(getattr(self, "_transport", None), ASGITransport):
+            return await mocked_get(self, url, *args, **kwargs)
+        async with AsyncClient(transport=ASGITransport(app=ehr.app), base_url="http://ehr") as c:
+            response = await c.get(httpx.URL(str(url)).path, headers=kwargs.get("headers"))
+        response.request = httpx.Request("GET", str(url))
+        calls.append((kwargs.get("headers"), response.status_code))
+        return response
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", via_real_ehr)
+    headers = auth_headers()
+    transport = ASGITransport(app=gateway_app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.post(
+            path, json={"patient_id": PATIENT_ID, "text": "кашель"}, headers=headers
+        )
+    assert response.status_code == 200
+    assert calls == [(headers, 200)]
+
+    # Токен не должен оставаться в checkpointer (он живёт дольше запроса).
+    saver = graph.checkpointer
+    dump = repr((saver.storage, saver.writes, saver.blobs))
+    assert PATIENT_ID in dump
+    assert headers["Authorization"].removeprefix("Bearer ") not in dump
 
 
 async def test_health_stays_open() -> None:

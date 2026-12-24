@@ -13,6 +13,9 @@ curl http://127.0.0.1:8000/health
 
 В PowerShell: `Copy-Item .env.example .env`.
 
+Если `.env` создан раньше v0.10.6, добавьте в него `ALLOW_REGISTRATION=true` (dev) и выполните
+`docker compose up -d`: без этой переменной регистрация закрыта (см. «Production hardening»).
+
 ### Миграции БД
 
 После первого `up` (и после появления новых миграций) один раз применить миграции Alembic:
@@ -672,8 +675,8 @@ Invoke-RestMethod -Method Post http://127.0.0.1:8003/search -ContentType 'applic
 - `GET /patients` требует Bearer JWT, как `/recommend` (общий `shared/auth_dep.py`): без токена или
   с недействительным — `401`. Клиент передаёт `Authorization`; на `401` показывает повторный вход,
   а не «Реестр недоступен». При `AUTH_REQUIRED=false` список открыт.
-- `GET /patient/{patient_id}` — внутренний вызов gateway → ehr_connector, токен не нужен: врача
-  аутентифицирует gateway. `GET /health` открыт.
+- `GET /patient/{patient_id}` тоже требует Bearer JWT (с v0.10.6). Gateway передаёт заголовок
+  `Authorization` врача в `node_load_patient`. `GET /health` открыт.
 - Если реестр недоступен (таймаут 5 с, ошибка HTTP), в списке — «Реестр недоступен» и ручной ввод
   UUID. Пациент по умолчанию в этом случае не подставляется: врач выбирает ручной ввод явно.
 - Панель «Контекст пациента» над рекомендацией: возраст и источник (EHR / по тексту / неизвестен),
@@ -695,13 +698,8 @@ Invoke-RestMethod -Method Post http://127.0.0.1:8003/search -ContentType 'applic
 - Выбор пациента не показывает детали FHIR (дату рождения, адрес): только «ФИО, возраст, пол».
 - Список пациентов загружается один раз при открытии окна. Если реестр был недоступен,
   перезапустите клиент.
-- **Реестр ещё не закрыт полностью — перед реальными данными это нужно исправить:**
-  - `GET /patient/{id}` отдаёт ФИО и дату рождения без токена любому, кто достаёт порт 8005, а id
-    тестовых пациентов идут подряд. Для clinic-mode: не публиковать порт и проксировать реестр
-    через gateway (или передавать `Authorization` из gateway).
-  - Токен для `GET /patients` может получить кто угодно: `POST /auth/register` на порту 8008 открыт.
-    Ролей нет (фаза 11b, OPA).
-  - Токен проверяется только по подписи: удаление пользователя не отзывает выданный JWT (до 24 ч).
+- Реестр отдаётся любому аутентифицированному пользователю: ролей нет, а удаление пользователя не
+  отзывает выданный JWT (см. «Production hardening»).
 - Предупреждение «Источник не найден» появляется и тогда, когда retrieval не ответил за 15 с:
   источников в таком ответе нет ни у одного правила.
 
@@ -909,16 +907,17 @@ Invoke-RestMethod -Method Post http://127.0.0.1:8003/search -ContentType 'applic
 
 ## Authentication (phase 6b)
 
-`POST /recommend` и `POST /recommend/stream` требуют JWT.
-`GET /health` открыт — его используют мониторинг и `scripts/verify.py`.
+`POST /recommend`, `POST /recommend/stream`, `GET /patients` и `GET /patient/{patient_id}` требуют
+JWT. `GET /health` открыт — его используют мониторинг и `scripts/verify.py`.
 
 | Переменная | По умолчанию | Назначение |
 |---|---|---|
 | `AUTH_REQUIRED` | `true` | `true` — без валидного Bearer gateway отвечает 401; `false` — локальная отладка без логина, actor=`anonymous` |
-| `JWT_SECRET` | `dev-secret` / значение из `.env` | общий секрет identity и gateway |
+| `JWT_SECRET` | `dev-secret` / значение из `.env` | общий секрет identity, gateway и ehr_connector |
+| `ALLOW_REGISTRATION` | `false` (в `.env.example` — `true`) | `false` — `POST /auth/register` отвечает 403 |
 
 - Identity выдаёт JWT HS256: claims `sub` (user_id), `email`, `iat`, `exp` (24 часа). Секрет — `JWT_SECRET`.
-- Gateway проверяет подпись **локально** (`services/gateway/app/auth_dep.py`) и не ходит в identity на каждый `/recommend`. Так запрос не зависит от доступности identity.
+- Gateway и ehr_connector проверяют подпись **локально** (`shared/auth_dep.py`) и не ходят в identity на каждый запрос. Так запрос не зависит от доступности identity.
 - В audit событие `recommendation_completed` пишет `actor_id` = `user_id` из токена и `email` в payload.
 - Клиент при старте показывает экран входа. Токен хранится в системном keyring (`cdss` / `jwt`); если keyring недоступен — только в памяти процесса. Все вызовы `recommend` / stream / audit отправляют `Authorization`. Ответ 401 сбрасывает сессию и возвращает к логину.
 - Ручная проверка:
@@ -947,6 +946,45 @@ curl -s -o /dev/null -w "%{http_code}\n" -X POST http://127.0.0.1:8000/recommend
 - `/docs` и `/openapi.json` в dev открыты. В prod закройте их на reverse proxy (basic auth / deny) или отключите.
 - Выход: кнопка «Выйти» удаляет токен из keyring и завершает приложение. Следующий запуск снова покажет экран входа.
 - В логах gateway пишется `user_id`, полный JWT не логируется.
+
+### Production hardening (11d-fix-2)
+
+- `ALLOW_REGISTRATION=false`: `POST /auth/register` отвечает `403`, в лог пишется только домен email.
+  `POST /auth/login` работает как раньше. `.env.example` ставит `true` — это настройка для разработки,
+  в production замените на `false`.
+- Значение применяется только при пересоздании контейнера: `docker compose up -d identity`
+  (`restart` оставит прежнее).
+- Пользователей при закрытой регистрации создаёт CLI (пароль от 8 символов):
+
+  ```bash
+  docker compose run --rm identity python services/identity/scripts/create_user.py \
+    --email doctor@clinic.by --password "..." --name "Иванов И.И."
+  ```
+
+  Пароль в аргументе попадает в историю shell: очистите её или выдайте временный пароль осознанно
+  (смены пароля пока нет). Кнопка «Регистрация» в клиенте при этом показывает отказ сервера.
+- `verify.py` и `integration_llm` регистрируют пользователей сами, им нужен
+  `ALLOW_REGISTRATION=true`.
+- `GET /patient/{patient_id}` требует Bearer JWT, как `/patients`. Gateway берёт заголовок врача из
+  запроса и передаёт его в `node_load_patient` через runtime context LangGraph, а не через state:
+  state сохраняется в checkpointer.
+
+Что **не** закрыто — исправить до работы с реальными данными:
+
+- `GET /events` сервиса audit (`:8006`) открыт без токена и отдаёт `patient_id`, email врача,
+  возраст и пол пациента; `POST /event` принимает события от кого угодно.
+- `POST /extract` (`:8001`) открыт: текст уходит в LLM без PII masking (оно стоит в gateway) за
+  счёт вашего ключа. Остальные внутренние сервисы и qdrant тоже без аутентификации.
+- Все порты опубликованы на `0.0.0.0`. Клиенту по сети нужны gateway, identity, ehr_connector
+  (список пациентов) и audit (вкладка «Аудит»); остальное наружу публиковать не нужно (индикаторы
+  их `/health` в клиенте станут серыми).
+- `JWT_SECRET` из `.env.example` заменить: зная секрет, можно выписать себе токен.
+
+Отложено до фазы 11b (OPA):
+
+- Токены удалённых пользователей не отзываются и действуют до истечения (24 ч).
+- Ролей (doctor / admin / nurse) нет: любой аутентифицированный пользователь может всё.
+- Admin-эндпоинтов для управления пользователями (list / delete) нет — только CLI.
 
 ## Клиент
 
@@ -995,6 +1033,8 @@ python scripts/verify.py
 .\.venv\Scripts\python.exe scripts\verify.py
 ```
 
+Нужен dev-режим: `ALLOW_REGISTRATION=true` в `.env` (скрипт регистрирует тестовых пользователей).
+
 Если `httpx` не установлен (типичный случай — системный Python), guard печатает в stderr `ERROR: httpx not found. Run from .venv: …` с командами активации и завершается с кодом 1 без traceback. При `AUTH_REQUIRED=true` скрипт проверяет 401 без токена, логинится и убеждается, что audit пишет `actor_id` пользователя.
 
 ### Как запускать тесты
@@ -1034,25 +1074,34 @@ docker compose run --rm gateway pytest tests/backend/ -m integration_llm -v
 `--reload-exclude 'tests/*'` не используется: под этот glob не попадают вложенные файлы вроде
 `tests/backend/test_canonical.py`.
 
-После изменения `docker-compose.yml` нужен `docker compose up -d` (пересоздаёт контейнеры);
-`docker compose restart` старую команду не меняет.
+После `git pull` на другой машине выполните `docker compose up -d`, а не `restart`: новые команды
+(например, `--reload-dir`) и переменные из `.env` применяются только при пересоздании контейнера.
 
-`verify.py` может упасть с `RemoteProtocolError`, если во время прогона сервис перезагружается
-после правки `.py` в `services/` или `shared/`. Дождитесь, пока стек поднимется (все `/health`
-отвечают), и запустите заново.
+### Сбои verify.py
+
+- `502` от `/recommend` — обычно таймаут DeepSeek (`LLM_TIMEOUT_SECONDS`, 30 с). Сбой временный,
+  повторите прогон. Настройки reload от него не защищают.
+- `RemoteProtocolError` возможен, если во время прогона сервис перезагружается после правки `.py` в
+  `services/` или `shared/`. Дождитесь, пока все `/health` отвечают, и запустите заново.
 
 ### Очистка тестовых пользователей
 
 `verify.py` и smoke-прогоны регистрируют пользователей в identity.
 
 ```bash
-docker compose run --rm gateway python scripts/cleanup_test_users.py           # dry-run: только список
-docker compose run --rm gateway python scripts/cleanup_test_users.py --apply   # удалить
+# dry-run (по умолчанию): только список smoke-* и verify-*
+docker compose run --rm identity python scripts/cleanup_test_users.py
+# удалить
+docker compose run --rm identity python scripts/cleanup_test_users.py --apply
+# другие префиксы: pytest- оставляет integration_llm, остальные — ручные прогоны
+docker compose run --rm identity python scripts/cleanup_test_users.py \
+  --prefix pytest- --prefix measure- --prefix diag- --prefix gui-   # затем --apply
 ```
 
-Удаляются адреса с префиксом `smoke-` или `verify-` на доменах `example.com` / `test.com`; удаление
-необратимо, записи audit не меняются. Другие префиксы добавляются явно, например
-`--prefix pytest-` (пользователи из `integration_llm`).
+`--prefix` **заменяет** список по умолчанию, а не дополняет его. Удаляются только адреса на доменах
+`example.com` / `test.com` (другой список — `--domain`, тоже заменяет). Удаление необратимо, записи
+audit не меняются. Префикс без дефиса шире, чем кажется (`pc` совпадёт и с `pcook@test.com`):
+сначала смотрите dry-run.
 
 ## Известные ограничения
 
@@ -1106,6 +1155,8 @@ Docker Desktop на Windows пробрасывает порты только н�
   `GET /patients`, выбор пациента и панель «Контекст пациента» в клиенте.
 - v0.10.5 — fix фазы 11d: `GET /patients` только с Bearer JWT (`shared/auth_dep.py`), reload только
   по `services/` и `shared/`, `scripts/cleanup_test_users.py`.
+- v0.10.6 — регистрация закрыта по умолчанию (`ALLOW_REGISTRATION`), CLI `create_user.py`,
+  `GET /patient/{id}` только с Bearer JWT, `--prefix` / `--domain` в очистке пользователей.
 
 ## Структура проекта
 

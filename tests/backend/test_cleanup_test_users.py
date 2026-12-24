@@ -29,16 +29,44 @@ def test_other_email_is_kept(email: str) -> None:
     assert not is_test_email(email)
 
 
-def test_extra_prefix_is_opt_in() -> None:
+def test_defaults_are_dry_run_on_test_domains() -> None:
+    args = parse_args([])
+    assert (args.apply, args.prefix, args.domain) == (
+        False,
+        ["smoke-", "verify-"],
+        ["example.com", "test.com"],
+    )
+
+
+def test_prefix_replaces_default_list() -> None:
+    args = parse_args(["--prefix", "pytest-", "--prefix", "gui"])
+    assert args.prefix == ["pytest-", "gui"]
+    assert is_test_email("pytest-abc@test.com", args.prefix, args.domain)
+    assert not is_test_email("smoke-1a2b@example.com", args.prefix, args.domain)
+
+
+def test_other_domain_is_kept_even_with_matching_prefix() -> None:
     args = parse_args(["--prefix", "pytest-"])
-    assert args.apply is False
-    assert is_test_email("pytest-abc@test.com", args.prefix)
+    assert not is_test_email("pytest-doctor@hospital.by", args.prefix, args.domain)
 
 
-@pytest.mark.parametrize("prefix", ["", "   "])
-def test_empty_prefix_is_rejected(prefix: str) -> None:
+def test_domain_replaces_default_list() -> None:
+    args = parse_args(["--domain", "ci.local"])
+    assert is_test_email("smoke-1@ci.local", args.prefix, args.domain)
+    assert not is_test_email("smoke-1@test.com", args.prefix, args.domain)
+
+
+@pytest.mark.parametrize("flag", ["--prefix", "--domain"])
+@pytest.mark.parametrize("value", ["", "   "])
+def test_empty_value_is_rejected(flag: str, value: str) -> None:
     with pytest.raises(SystemExit):
-        parse_args(["--prefix", prefix])
+        parse_args([flag, value])
+
+
+def test_apply_and_dry_run_are_exclusive() -> None:
+    assert parse_args(["--dry-run"]).apply is False
+    with pytest.raises(SystemExit):
+        parse_args(["--apply", "--dry-run"])
 
 
 class _Result:

@@ -13,6 +13,11 @@ ACCESS_TOKEN_TTL = timedelta(hours=24)
 _pwd_context = CryptContext(schemes=["argon2"], deprecated="auto")
 
 
+def normalize_email(email: str) -> str:
+    """Единый вид email для регистрации, входа и CLI create_user."""
+    return email.strip().lower()
+
+
 def hash_password(password: str) -> str:
     return _pwd_context.hash(password)
 

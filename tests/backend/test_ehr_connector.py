@@ -28,7 +28,7 @@ def client() -> Iterator[TestClient]:
 
 
 def _get(client: TestClient, patient_id: str) -> dict:
-    response = client.get(f"/patient/{patient_id}")
+    response = client.get(f"/patient/{patient_id}", headers=auth_headers())
     assert response.status_code == 200, response.text
     return response.json()
 
@@ -99,10 +99,37 @@ def test_patients_list_open_when_auth_disabled(
     assert client.get("/patients").status_code == 200
 
 
-def test_health_and_single_patient_need_no_token(client: TestClient) -> None:
-    """GET /patient/{id} — внутренний вызов gateway, он не передаёт Authorization."""
-    assert client.get("/health").status_code == 200
+@pytest.mark.parametrize("patient_id", [ADULT, "99999999-9999-9999-9999-999999999999"])
+def test_patient_get_requires_auth(client: TestClient, patient_id: str) -> None:
+    """Неизвестный id тоже 401: без токена нельзя даже проверить, есть ли пациент."""
+    response = client.get(f"/patient/{patient_id}")
+    assert response.status_code == 401
+    assert response.headers["WWW-Authenticate"] == "Bearer"
+    assert "birthDate" not in response.text
+
+
+@pytest.mark.parametrize(
+    "token", ["garbage", make_access_token(secret="other-secret"), make_access_token(ttl_hours=-1)]
+)
+def test_patient_get_invalid_token(client: TestClient, token: str) -> None:
+    response = client.get(f"/patient/{ADULT}", headers={"Authorization": f"Bearer {token}"})
+    assert response.status_code == 401
+    assert "Adult" not in response.text
+
+
+def test_patient_get_with_auth(client: TestClient) -> None:
+    assert _get(client, ADULT)["birthDate"] == "1980-01-01"
+
+
+def test_patient_get_open_when_auth_disabled(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(settings, "auth_required", False)
     assert client.get(f"/patient/{ADULT}").status_code == 200
+
+
+def test_health_needs_no_token(client: TestClient) -> None:
+    assert client.get("/health").status_code == 200
 
 
 def test_patients_list(client: TestClient) -> None:

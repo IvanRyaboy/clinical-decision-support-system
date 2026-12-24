@@ -146,6 +146,10 @@ def check_login_flow() -> str | None:
         if r.status_code not in (200, 201) and not auth_required():
             skipped(f"login flow skipped: register -> {r.status_code}")
             return None
+        assert r.status_code != 403, (
+            "register -> 403: verify.py требует ALLOW_REGISTRATION=true в .env (dev-режим); "
+            "после правки .env выполните docker compose up -d identity"
+        )
         assert r.status_code in (200, 201), f"register -> {r.status_code}: {r.text[:200]}"
         r = client.post(f"{IDENTITY}/auth/login", json={"email": email, "password": password})
         if r.status_code != 200 and not auth_required():
@@ -276,6 +280,10 @@ def check_identity() -> None:
     creds = {"email": email, "password": "S3cret-pass!"}
     with httpx.Client(timeout=15.0) as client:
         r = client.post(f"{IDENTITY}/auth/register", json={**creds, "full_name": "Verify"})
+        if r.status_code == 403:
+            # 14.41: закрытая регистрация — штатный режим, а не ошибка.
+            skipped("registration disabled (ALLOW_REGISTRATION=false), register/login пропущены")
+            return
         assert r.status_code == 201, f"register -> {r.status_code}: {r.text[:200]}"
         r = client.post(f"{IDENTITY}/auth/register", json=creds)
         assert r.status_code == 409, f"повторная регистрация -> {r.status_code}"
@@ -503,7 +511,7 @@ def check_patient_context(token: str | None) -> None:
             (child, "2015-01-01", "male"),
             (elderly, "1950-01-01", "female"),
         ]:
-            r = client.get(f"{EHR}/patient/{pid}")
+            r = client.get(f"{EHR}/patient/{pid}", headers=_auth_headers(token))
             assert r.status_code == 200, f"patient {pid} -> {r.status_code}: {r.text[:200]}"
             patient = r.json()
             assert patient.get("birthDate") == born, f"unexpected birthDate: {patient}"
@@ -1014,6 +1022,20 @@ def check_patient_context(token: str | None) -> None:
             assert key in done, f"done missing {key}: {sorted(done)}"
         assert done["age_source"] == "fhir", done["age_source"]
         ok("stream done contains metadata")
+
+        # 14.40: карточка пациента — только с токеном (gateway передаёт его сам).
+        url = f"{EHR}/patient/{PATIENT_ID}"
+        if auth_required():
+            for headers in ({}, {"Authorization": "Bearer garbage"}):
+                r = client.get(url, headers=headers)
+                assert r.status_code == 401, f"/patient/{{id}} {headers} -> {r.status_code}"
+        else:
+            skipped("AUTH_REQUIRED=false, проверка 401 на /patient/{id} пропущена")
+        r = client.get(url, headers=_auth_headers(token))
+        assert r.status_code == 200, f"/patient/{{id}} -> {r.status_code}: {r.text[:200]}"
+        assert "birthDate" in r.json(), r.json()
+        guard = "401 without auth, " if auth_required() else ""
+        ok(f"/patient/{{id}}: {guard}200 with token")
 
 
 def check_pii_masking(token: str | None) -> None:

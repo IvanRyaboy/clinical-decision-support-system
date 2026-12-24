@@ -109,7 +109,11 @@ async def list_patients(
 
 
 @app.get("/patient/{patient_id}")
-async def get_patient(patient_id: str) -> dict[str, Any]:
+async def get_patient(
+    patient_id: str,
+    user: CurrentUser = Depends(get_current_user),  # noqa: B008 — FastAPI Depends
+) -> dict[str, Any]:
+    """FHIR Patient. Только с Bearer JWT: gateway передаёт токен врача из своего запроса."""
     record = app.state.patients.get(patient_id.lower())
     if record is None:
         log.warning("patient_not_found_default", patient_id=patient_id)

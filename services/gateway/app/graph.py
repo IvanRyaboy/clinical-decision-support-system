@@ -13,6 +13,7 @@ import structlog
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, StateGraph
+from langgraph.runtime import Runtime
 
 from services.gateway.app.llm import LLMError, complete_chat, stream_chat
 from services.gateway.app.pii import mask_for_llm
@@ -186,6 +187,13 @@ def _merge_events(current: list[str] | None, update: list[str] | None) -> list[s
     return merged
 
 
+class GraphContext(TypedDict, total=False):
+    """Данные одного запроса, которые не должны оседать в checkpointer (в отличие от state)."""
+
+    # Заголовок Authorization врача: его ждёт ehr_connector.
+    authorization: str | None
+
+
 class RecommendationState(TypedDict):
     patient_id: str
     input_text: str  # оригинал: виден врачу, в облачную LLM не уходит
@@ -266,9 +274,11 @@ async def _post_json(url: str, payload: dict[str, Any], timeout: float = 30.0) -
     return data
 
 
-async def _get_json(url: str, timeout: float) -> dict[str, Any]:
+async def _get_json(
+    url: str, timeout: float, headers: dict[str, str] | None = None
+) -> dict[str, Any]:
     async with httpx.AsyncClient(timeout=timeout) as client:
-        response = await client.get(url)
+        response = await client.get(url, headers=headers)
         response.raise_for_status()
         data = response.json()
     if not isinstance(data, dict):
@@ -306,12 +316,16 @@ def _sex_from_gender(gender: object) -> str | None:
     return str(gender) if gender in ("male", "female") else "unknown"
 
 
-async def node_load_patient(state: RecommendationState) -> dict[str, Any]:
+async def node_load_patient(
+    state: RecommendationState, runtime: Runtime[GraphContext]
+) -> dict[str, Any]:
     events = [*state.get("events", []), "load_patient"]
+    authorization = (runtime.context or {}).get("authorization")
     try:
         patient = await _get_json(
             f"{settings.ehr_url}/patient/{state['patient_id']}",
             timeout=settings.ehr_timeout_seconds,
+            headers={"Authorization": authorization} if authorization else {},
         )
     except (httpx.HTTPError, ValueError) as exc:
         # EHR — best-effort: без контекста возрастные правила просто не срабатывают.
@@ -1047,7 +1061,7 @@ def route_after_rules(state: RecommendationState) -> str:
 
 
 def build_graph():
-    builder = StateGraph(RecommendationState)
+    builder = StateGraph(RecommendationState, context_schema=GraphContext)
     builder.add_node("node_load_patient", node_load_patient)
     builder.add_node("node_extract", node_extract)
     builder.add_node("node_merge_patient_context", node_merge_patient_context)

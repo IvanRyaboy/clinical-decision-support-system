@@ -23,6 +23,8 @@ class Settings(BaseSettings):
     llm_timeout_seconds: int = 30
     jwt_secret: str = "dev-secret"
     auth_required: bool = True
+    # Открытая регистрация в identity. false — пользователей создаёт только CLI create_user.py.
+    allow_registration: bool = False
     log_level: str = "INFO"
     ruleset_path: str = "/app/data/rules/rules_v1.json"
     fever_threshold_celsius: float = 38.0

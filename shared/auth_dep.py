@@ -38,6 +38,13 @@ def _user_from_token(token: str) -> CurrentUser:
     )
 
 
+def get_current_user_with_token(
+    authorization: str | None = Header(default=None),
+) -> tuple[CurrentUser, str | None]:
+    """Пользователь и исходный заголовок — чтобы передать его соседнему сервису."""
+    return get_current_user(authorization), authorization
+
+
 def get_current_user(authorization: str | None = Header(default=None)) -> CurrentUser:
     """Валидирует `Authorization: Bearer <jwt>`. При AUTH_REQUIRED=false пускает anonymous."""
     if not settings.auth_required:

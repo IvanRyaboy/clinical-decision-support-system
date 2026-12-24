@@ -1,5 +1,6 @@
 from typing import Any
 
+import structlog
 from fastapi import Depends, FastAPI, HTTPException, Response, status
 from fastapi.concurrency import run_in_threadpool
 from sqlalchemy.exc import IntegrityError
@@ -10,16 +11,24 @@ from services.identity.app.auth import (
     create_access_token,
     get_current_user,
     hash_password,
+    normalize_email,
     verify_password,
 )
 from services.identity.app.models import AppUser
 from shared.db import check_db, get_session
 from shared.logging import RequestLoggingMiddleware, configure_logging
 from shared.schemas import HealthStatus, LoginRequest, RegisterRequest, TokenResponse
+from shared.settings import settings
 
 SERVICE = "identity"
 
+REGISTRATION_DISABLED_DETAIL = (
+    "Registration is disabled. Use CLI: `docker compose run --rm identity python "
+    "services/identity/scripts/create_user.py` or contact admin."
+)
+
 configure_logging(SERVICE)
+log = structlog.get_logger()
 app = FastAPI(title="cdss-identity")
 app.add_middleware(RequestLoggingMiddleware, service=SERVICE)
 
@@ -30,10 +39,6 @@ def _token_for(user: AppUser) -> TokenResponse:
         user_id=str(user.id),
         email=user.email,
     )
-
-
-def _normalize_email(email: str) -> str:
-    return email.strip().lower()
 
 
 @app.get("/health", response_model=HealthStatus)
@@ -51,7 +56,13 @@ async def register(
     body: RegisterRequest,
     session: AsyncSession = Depends(get_session),  # noqa: B008 — FastAPI Depends
 ) -> TokenResponse:
-    email = _normalize_email(body.email)
+    if not settings.allow_registration:
+        # Только домен: полный адрес того, кто пробует зарегистрироваться, в логи не попадает.
+        _, at, domain = body.email.rpartition("@")
+        log.warning("registration_blocked", email_domain=domain.strip().lower() if at else "?")
+        raise HTTPException(status.HTTP_403_FORBIDDEN, REGISTRATION_DISABLED_DETAIL)
+
+    email = normalize_email(body.email)
     existing = (await session.exec(select(AppUser).where(AppUser.email == email))).first()
     if existing:
         raise HTTPException(status.HTTP_409_CONFLICT, "Email already registered")
@@ -76,7 +87,7 @@ async def login(
     body: LoginRequest,
     session: AsyncSession = Depends(get_session),  # noqa: B008 — FastAPI Depends
 ) -> TokenResponse:
-    email = _normalize_email(body.email)
+    email = normalize_email(body.email)
     user = (await session.exec(select(AppUser).where(AppUser.email == email))).first()
     password_ok = bool(user) and await run_in_threadpool(
         verify_password,
